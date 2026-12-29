@@ -38,10 +38,15 @@ Zero ROCm. Zero CUDA. One MIT Rust (`ash 0.38`) + Vulkan 1.3 SPIR-V codebase tha
 | **RX 7800 XT** | `512` | `128×128` / `128×128` | `37.8` | `1,516.6` | `49.3` | `68.7` | `1,985.9` | `3,658.3 us` | `21.13 TOP/s` | `1223.15` |
 | **RX 7800 XT** | `512` | **`128×64` / `64×64`** | `36.3` | `1,411.2` | `48.7` | `67.4` | **`1,876.6`** | **`3,440.1 us`** | **`22.47 TOP/s`** (`+6.3%`, `148.8K` 1L-eq) | `1223.15` |
 
-### All `15/15` FITQ 2.0 Codes + Real `Ling-3.3-flash` (`model-00005`/`00006`) Verification (`PASS`)
+### All `15/15` FITQ 2.0 Codes + Full 38-Shard `Ling-3.3-flash-FITQ2-2bpw` Verification (`28/28 PASS`)
 - Synthetic `[4096,4096]` parity: **30/30 PASS** on `RX 7900 XT` (`fq0p5..fq6`, `DOT4` + `INT8 WMMA M=512`, `rel_l2 = 3.03e-8..4.50e-8`, `36.74–40.42 TOP/s`) and **20/20 PASS** on `RX 7800 XT` (`23.78–25.78 TOP/s`).
 - Real `Ling-3.3-flash` `fq6` `L46 o_proj [4096,8192]` (`24.02 MB`): `fq6_dot4_tpb2` jumped `331.7 → 726.6 GB/s` (`34.67 us`, **`+2.19×`**, `94.5%` peak) on `RX 7900 XT` and `417.5 → 568.2 GB/s` (`44.34 us`, **`+1.36×`**, `96.3%` peak) on `RX 7800 XT`.
-- Real `Ling-3.3-flash` `model-00006` low-bit tensors (`fq1 [2560,4096]`, `fq1p25 [4096,1280]`, `fq1p5 [4096,1280]`): **12/12 PASS** across both GPUs (`rel_l2 = 2.84e-8..4.95e-8`, `32.28–35.17 TOP/s` on `RX 7900 XT`; `23.46–24.44 TOP/s` on `RX 7800 XT`).
+- Full **14/14 real `Ling-3.3-flash` code audit** (`fitq_manifest.json.sha256` verified `MATCH=True`, `fq0p75..fq6` across all 38 shards, `RX 7900 XT`): **`28/28 PASS`** (`rel_l2 = 3.36e-8..6.00e-8`), peaking at **`51.54 TOP/s` (`fq3p5 [4096,10240]`, `833.32 us`, `11.28 TB/s`)**, **`48.73 TOP/s` (`fq2 [8192,4096]`, `705.08 us`)**, and **`16.00 TB/s` (`fq5p5 [4096,8192]`, `20.8×` DRAM peak)**!
+- **Branchless `get_k0/get_k1` + sliding-window `row4` decode (`fq0p5..fq2`, ~70% of `Ling-3.3-flash`, `RX 7900 XT` `[4096,4096]`):**
+  - `fq0p5`: `38.25 → 4.76 us` (`27.9 → 224.4 GB/s`, **`8.04×`**) | `fq0p75`: `11.47 → 7.04 us` (`139.0 → 226.4 GB/s`, **`1.63×`**)
+  - `fq1`: `8.63 → 7.40 us` (`245.3 → 286.3 GB/s`, **`+16.7%`**) | `fq1p25`: `11.92 → 11.21 us` (`221.6 → 235.7 GB/s`, **`+6.4%`**)
+  - `fq1p5`: `11.89 → 11.20 us` (`266.2 → 282.7 GB/s`, **`+6.2%`**) | `fq1p75`: `14.67 → 12.97 us` (`251.5 → 284.5 GB/s`, **`+13.1%`**)
+  - `fq2`: `12.21 → 11.04 us` (`345.2 → 381.7 GB/s`, **`+10.6%`**) | `fq3`: `13.17 → 12.72 us` (`496.3 GB/s`) | `fq4`: `14.79 → 14.47 us` (`581.2 GB/s`).
 
 ## Verified Cold-VRAM Benchmarks (`>=340 MB` Ring / `128`-Expert BDA Pool)
 

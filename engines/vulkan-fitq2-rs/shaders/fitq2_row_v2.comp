@@ -103,20 +103,23 @@ float load_sr(uint row) {
     return ((row & 1u) == 0u) ? pair.x : pair.y;
 }
 
+uint get_k0(uint ph) { return (ph == 0u) ? 0xA4B0A0D3u : ((ph == 1u) ? 0x56A38BFBu : ((ph == 2u) ? 0x67BC822Du : 0xED744423u)); }
+uint get_k1(uint ph) { return (ph == 0u) ? 0xCA260199u : ((ph == 1u) ? 0xE0A3BAE7u : ((ph == 2u) ? 0x30541CA5u : 0x6764AA37u)); }
+
 uint decode_step_generic(uint base, uint t) {
 #if CODE_ID == 0
     uint w = t >> 2u; uint prev = (w == 0u) ? 3u : (w - 1u); uint ph = t & 3u;
     uint x = align_r(streams[base + prev], streams[base + w], 24u - (ph << 3u));
-    return x * K0[ph];
+    return x * get_k0(ph);
 #elif CODE_ID == 1
     uint end = 12u * (t + 1u); uint w = (end - 1u) >> 5u; uint prev = (w == 0u) ? 5u : (w - 1u);
     uint x = align_r(streams[base + prev], streams[base + w], ((w + 1u) << 5u) - end);
-    uint a = x * K0[t & 3u];
+    uint a = x * get_k0(t & 3u);
     return a - ((a >> 1u) & 0x55555555u);
 #elif CODE_ID == 2
     uint w = t >> 2u; uint prev = (w == 0u) ? 7u : (w - 1u); uint ph = t & 3u;
     uint x = align_r(streams[base + prev], streams[base + w], 24u - (ph << 3u));
-    return x * K0[ph];
+    return x * get_k0(ph);
 #elif CODE_ID == 3
     uint end = 10u * (t + 1u); uint w = (end - 1u) >> 5u; uint prev = (w == 0u) ? 9u : (w - 1u);
     uint x = align_r(streams[base + prev], streams[base + w], ((w + 1u) << 5u) - end);
@@ -128,11 +131,11 @@ uint decode_step_generic(uint base, uint t) {
 #elif CODE_ID == 5
     uint end = 7u * (t + 1u); uint w = (end - 1u) >> 5u; uint prev = (w == 0u) ? 13u : (w - 1u);
     uint x = align_r(streams[base + prev], streams[base + w], ((w + 1u) << 5u) - end);
-    return nib4(x * K0[t & 3u]);
+    return nib4(x * get_k0(t & 3u));
 #elif CODE_ID == 6
     uint w = t >> 2u; uint prev = (w == 0u) ? 15u : (w - 1u); uint ph = t & 3u;
     uint x = align_r(streams[base + prev], streams[base + w], 24u - (ph << 3u));
-    return nib4(x * K0[ph]) + ((x * K1[ph]) & 0x0F0F0F0Fu);
+    return nib4(x * get_k0(ph)) + ((x * get_k1(ph)) & 0x0F0F0F0Fu);
 #elif CODE_ID == 7
     uint end = 10u * (t + 1u);
     uint w = (end - 1u) >> 5u;
@@ -140,7 +143,7 @@ uint decode_step_generic(uint base, uint t) {
     uint sh = ((w + 1u) << 5u) - end;
     uint x = align_r(streams[base + prev], streams[base + w], sh);
     uint ph = t & 3u;
-    return nib4(x * K0[ph]) + ((x * K1[ph]) & 0x0F0F0F0Fu);
+    return nib4(x * get_k0(ph)) + ((x * get_k1(ph)) & 0x0F0F0F0Fu);
 #elif CODE_ID == 8
     uint w = t >> 2u;
     uint prev = (w == 0u) ? 15u : (w - 1u);
@@ -192,14 +195,14 @@ uint decode_step_generic(uint base, uint t) {
     uint end = 10u * (t + 1u); uint w = (end - 1u) >> 5u; uint prev = (w == 0u) ? 19u : (w - 1u);
     uint x = align_r(streams[base + prev], streams[base + w], ((w + 1u) << 5u) - end);
     uint ph = t & 3u;
-    uint c = nib4(x * K0[ph]) + ((x * K1[ph]) & 0x0F0F0F0Fu);
+    uint c = nib4(x * get_k0(ph)) + ((x * get_k1(ph)) & 0x0F0F0F0Fu);
     uint f = (streams[base + 20u + (t >> 2u)] >> (ph << 1u)) & 0x03030303u;
     return c + (f << 2u);
 #elif CODE_ID == 13
     uint end = 6u * (t + 1u); uint w = (end - 1u) >> 5u; uint prev = (w == 0u) ? 11u : (w - 1u);
     uint x = align_r(streams[base + prev], streams[base + w], ((w + 1u) << 5u) - end) & 0x00FFFFFFu;
     uint ph = t & 3u;
-    uint c = nib4(x * K0[ph]) + ((x * K1[ph]) & 0x0F0F0F0Fu);
+    uint c = nib4(x * get_k0(ph)) + ((x * get_k1(ph)) & 0x0F0F0F0Fu);
     uint f = (streams[base + 12u + (t >> 1u)] >> ((t & 1u) << 2u)) & 0x0F0F0F0Fu;
     return 3u * c + (f << 2u);
 #elif CODE_ID == 14
@@ -286,6 +289,72 @@ void decode_row4(uint base, uint r, out uint p0, out uint p1, out uint p2, out u
     p1 = (c1 << 2u) + 7u * f1;
     p2 = (c2 << 2u) + 7u * f2;
     p3 = (c3 << 2u) + 7u * f3;
+#elif CODE_ID == 2
+    uint w = r >> 1u;
+    uint wp = streams[base + ((w == 0u) ? 7u : (w - 1u))];
+    uint wc = streams[base + w];
+    uint a0, a1;
+    if ((r & 1u) == 0u) {
+        a0 = ((wp << 8u)  | (wc >> 24u)) * 0xA4B0A0D3u;
+        a1 = ((wp << 16u) | (wc >> 16u)) * 0x56A38BFBu;
+    } else {
+        a0 = ((wp << 24u) | (wc >> 8u))  * 0x67BC822Du;
+        a1 = wc                          * 0xED744423u;
+    }
+    p0 = a0 & 0x0F0F0F0Fu;
+    p1 = (a0 >> 4u) & 0x0F0F0F0Fu;
+    p2 = a1 & 0x0F0F0F0Fu;
+    p3 = (a1 >> 4u) & 0x0F0F0F0Fu;
+#elif CODE_ID == 3 || CODE_ID == 4
+    const uint KS = (CODE_ID == 3) ? 10u : 12u;
+    const uint WC = (CODE_ID == 3) ? 10u : 12u;
+    uint e0 = KS * ((r << 1u) + 1u);
+    uint w0i = (e0 - 1u) >> 5u;
+    uint w0 = streams[base + ((w0i == 0u) ? (WC - 1u) : (w0i - 1u))];
+    uint w1 = streams[base + w0i];
+    uint w2 = streams[base + ((w0i == WC - 1u) ? 0u : (w0i + 1u))];
+    uint s0 = ((w0i + 1u) << 5u) - e0;
+    uint x0 = (s0 == 0u) ? w1 : ((w0 << (32u - s0)) | (w1 >> s0));
+    bool c1 = (s0 >= KS);
+    uint s1 = c1 ? (s0 - KS) : (s0 + 32u - KS);
+    uint x1 = (s1 == 0u) ? (c1 ? w1 : w2) : (((c1 ? w0 : w1) << (32u - s1)) | ((c1 ? w1 : w2) >> s1));
+    uint ph0 = (r << 1u) & 3u;
+    uint k0_0 = (ph0 == 0u) ? 0xA4B0A0D3u : 0x67BC822Du;
+    uint k1_0 = (ph0 == 0u) ? 0xCA260199u : 0x30541CA5u;
+    uint k0_1 = (ph0 == 0u) ? 0x56A38BFBu : 0xED744423u;
+    uint k1_1 = (ph0 == 0u) ? 0xE0A3BAE7u : 0x6764AA37u;
+    p0 = nib4(x0 * k0_0); p1 = nib4(x0 * k1_0);
+    p2 = nib4(x1 * k0_1); p3 = nib4(x1 * k1_1);
+#elif CODE_ID == 5
+    uint e0 = 28u * r + 7u;
+    uint w0i = (e0 - 1u) >> 5u;
+    uint w0 = streams[base + ((w0i == 0u) ? 13u : (w0i - 1u))];
+    uint w1 = streams[base + w0i];
+    uint w2 = streams[base + ((w0i == 13u) ? 0u : (w0i + 1u))];
+    uint s0 = ((w0i + 1u) << 5u) - e0;
+    uint x0 = (s0 == 0u) ? w1 : ((w0 << (32u - s0)) | (w1 >> s0));
+    bool c1 = (s0 >= 7u);  uint s1 = c1 ? (s0 - 7u)  : (s0 + 25u);
+    uint x1 = (s1 == 0u) ? (c1 ? w1 : w2) : (((c1 ? w0 : w1) << (32u - s1)) | ((c1 ? w1 : w2) >> s1));
+    bool c2 = (s0 >= 14u); uint s2 = c2 ? (s0 - 14u) : (s0 + 18u);
+    uint x2 = (s2 == 0u) ? (c2 ? w1 : w2) : (((c2 ? w0 : w1) << (32u - s2)) | ((c2 ? w1 : w2) >> s2));
+    bool c3 = (s0 >= 21u); uint s3 = c3 ? (s0 - 21u) : (s0 + 11u);
+    uint x3 = (s3 == 0u) ? (c3 ? w1 : w2) : (((c3 ? w0 : w1) << (32u - s3)) | ((c3 ? w1 : w2) >> s3));
+    p0 = nib4(x0 * 0xA4B0A0D3u);
+    p1 = nib4(x1 * 0x56A38BFBu);
+    p2 = nib4(x2 * 0x67BC822Du);
+    p3 = nib4(x3 * 0xED744423u);
+#elif CODE_ID == 6
+    uint prev_idx = (r == 0u) ? 15u : (r - 1u);
+    uint wp = streams[base + prev_idx];
+    uint wc = streams[base + r];
+    uint x0 = (wp << 8u)  | (wc >> 24u);
+    uint x1 = (wp << 16u) | (wc >> 16u);
+    uint x2 = (wp << 24u) | (wc >> 8u);
+    uint x3 = wc;
+    p0 = nib4(x0 * 0xA4B0A0D3u) + ((x0 * 0xCA260199u) & 0x0F0F0F0Fu);
+    p1 = nib4(x1 * 0x56A38BFBu) + ((x1 * 0xE0A3BAE7u) & 0x0F0F0F0Fu);
+    p2 = nib4(x2 * 0x67BC822Du) + ((x2 * 0x30541CA5u) & 0x0F0F0F0Fu);
+    p3 = nib4(x3 * 0xED744423u) + ((x3 * 0x6764AA37u) & 0x0F0F0F0Fu);
 #elif CODE_ID == 7
     uint a = (40u * r + 9u) >> 5u;
     uint w0 = streams[base + ((a == 0u) ? 19u : (a - 1u))];
@@ -345,10 +414,10 @@ void decode_row4(uint base, uint r, out uint p0, out uint p1, out uint p2, out u
     uint t0 = r << 1u, t1 = t0 + 1u;
     uint x0 = decode_step_generic(base, t0);
     uint x1 = decode_step_generic(base, t1);
-    p0 = nib4(x0 * K0[t0 & 3u]);
-    p1 = nib4(x0 * K1[t0 & 3u]);
-    p2 = nib4(x1 * K0[t1 & 3u]);
-    p3 = nib4(x1 * K1[t1 & 3u]);
+    p0 = nib4(x0 * get_k0(t0 & 3u));
+    p1 = nib4(x0 * get_k1(t0 & 3u));
+    p2 = nib4(x1 * get_k0(t1 & 3u));
+    p3 = nib4(x1 * get_k1(t1 & 3u));
 #else
     uint t0 = r << 2u;
     p0 = decode_step_generic(base, t0);
