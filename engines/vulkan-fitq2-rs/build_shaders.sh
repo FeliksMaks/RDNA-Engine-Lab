@@ -35,7 +35,15 @@ for c in 11 13; do
   build i8_w4m2n8_c${c}.spv -DCODE_ID=$c -DWAVES_M=4 -DMT=2 -DNT=8 shaders/fitq2_prefill_wmma_int8.comp
   build i8_w4m2n4_c${c}.spv -DCODE_ID=$c -DWAVES_M=4 -DMT=2 -DNT=4 shaders/fitq2_prefill_wmma_int8.comp
 done
-# Grouped MoE k=8 (BDA, single dispatch)
+# Grouped MoE k=8 (BDA, single dispatch — Hy4.1 + Ling-3.3-flash codes 1..9)
+# Codes 3,4,5 (Hy4.1 routed experts fq1p25/fq1p5/fq1p75) use zero-LDS Wave32/64 subgroupShuffle + UNROLL=2 MLP
+for c in 1 2 6; do
+  build moe_c${c}_dot4.spv   -DCODE_ID=$c -DKGROUPS=2 -DTILES_PER_BLK=1 -DUSE_DOT4=1 shaders/fitq2_moe_grouped.comp
+done
+for c in 3 4 5; do
+  build moe_c${c}_dot4.spv    -DCODE_ID=$c -DKGROUPS=1 -DTILES_PER_BLK=4 -DUNROLL=2 shaders/fitq2_moe_v3_shfl.comp
+  build moe_c${c}_t8_dot4.spv -DCODE_ID=$c -DKGROUPS=1 -DTILES_PER_BLK=8 -DUNROLL=2 shaders/fitq2_moe_v3_shfl.comp
+done
 build moe_fq2p5_f32.spv  -DCODE_ID=7 -DKGROUPS=4 -DTILES_PER_BLK=1 -DUSE_DOT4=0 shaders/fitq2_moe_grouped.comp
 build moe_fq2p5_dot4.spv -DCODE_ID=7 -DKGROUPS=4 -DTILES_PER_BLK=1 -DUSE_DOT4=1 shaders/fitq2_moe_grouped.comp
 build moe_fq3_f32.spv    -DCODE_ID=8 -DKGROUPS=4 -DTILES_PER_BLK=4 -DUSE_DOT4=0 shaders/fitq2_moe_grouped.comp
