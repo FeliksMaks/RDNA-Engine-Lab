@@ -1,0 +1,225 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+
+// Experimental INT8 WMMA v2 for narrow FITQ 2.0 codes (CODE_ID 3=fq1p25, 4=fq1p5, 5=fq1p75):
+// - Coalesced 1-load-per-tile via subgroupShuffle (cuts ld.global 4x on c3/c4, 8x on c5!)
+// - Zero-branch hoisted index/shift precomputation (eliminates 2x-4x div/shift/select per tile!)
+// - Double-safe `lane & ~15u` (works on BOTH Wave32 and Wave64, though pipeline enforces Wave32).
+
+#ifndef CODE_ID
+#define CODE_ID 3
+#endif
+#ifndef WAVES_M
+#define WAVES_M 4
+#endif
+#ifndef MT
+#define MT 2
+#endif
+#ifndef NT
+#define NT 8
+#endif
+
+layout(local_size_x = 32 * WAVES_M, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer StreamsBuf { uint streams[]; };
+layout(std430, binding = 1) readonly  buffer SRowBuf    { uint s_row_u32[]; };
+layout(std430, binding = 2) readonly  buffer XQ8Buf     { uint x_q8_u32[]; };
+layout(std430, binding = 3) readonly  buffer XScaleBuf  { float x_scale[]; };
+layout(std430, binding = 4) readonly  buffer XQSumBuf   { int x_qsum[]; };
+layout(std430, binding = 5) writeonly buffer YOutBuf    { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint s_row_is_f32;
+    float unit;
+} pc;
+
+const uint K0_0 = 0xA4B0A0D3u, K0_1 = 0x56A38BFBu, K0_2 = 0x67BC822Du, K0_3 = 0xED744423u;
+const uint K1_0 = 0xCA260199u, K1_1 = 0xE0A3BAE7u, K1_2 = 0x30541CA5u, K1_3 = 0x6764AA37u;
+
+#if CODE_ID == 3
+const uint W_TILE = 10u; const float BIAS = 113.0;
+#elif CODE_ID == 4
+const uint W_TILE = 12u; const float BIAS = 113.0;
+#elif CODE_ID == 5
+const uint W_TILE = 14u; const float BIAS = 113.0;
+#else
+#error "i8_v2 supports CODE_ID 3,4,5"
+#endif
+
+const uint M_WG_ROWS = uint(WAVES_M * MT * 16);
+
+uint nib4(uint u) { return (u & 0x0F0F0F0Fu) + ((u >> 4u) & 0x0F0F0F0Fu); }
+
+shared int8_t sW[NT][256];
+shared int8_t sX[WAVES_M * MT][256];
+shared int    sOut[WAVES_M][256];
+
+void write_p4(uint wt, uint dst, uint p) {
+    uint s = p ^ 0x80808080u;
+    sW[wt][dst + 0u] = int8_t(bitfieldExtract(int(s), 0,  8));
+    sW[wt][dst + 1u] = int8_t(bitfieldExtract(int(s), 8,  8));
+    sW[wt][dst + 2u] = int8_t(bitfieldExtract(int(s), 16, 8));
+    sW[wt][dst + 3u] = int8_t(bitfieldExtract(int(s), 24, 8));
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wid = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+    uint r = lane & 15u;
+    uint half_base = lane & ~15u;
+    uint tn0 = gl_WorkGroupID.x * uint(NT);
+    uint m_wg = gl_WorkGroupID.y * M_WG_ROWS;
+    uint tiles_n = pc.N >> 4u;
+    uint tiles_k = pc.K >> 4u;
+    if (tn0 >= tiles_n) return;
+
+    // Precompute ALL loop-invariant shuffle indices & shifts ONCE!
+#if CODE_ID == 3 || CODE_ID == 4
+    const uint KS = (CODE_ID == 3) ? 10u : 12u;
+    const uint WC = (CODE_ID == 3) ? 10u : 12u;
+    uint e0 = KS * ((r << 1u) + 1u);
+    uint w0i = (e0 - 1u) >> 5u;
+    uint i0 = half_base + ((w0i == 0u) ? (WC - 1u) : (w0i - 1u));
+    uint i1 = half_base + w0i;
+    uint i2 = half_base + ((w0i == WC - 1u) ? 0u : (w0i + 1u));
+    uint s0 = ((w0i + 1u) << 5u) - e0;
+    uint l0 = 32u - s0;
+    bool c1 = (s0 >= KS);
+    uint s1 = c1 ? (s0 - KS) : (s0 + 32u - KS);
+    uint l1 = 32u - s1;
+    uint ph0 = (r << 1u) & 3u;
+    uint k0_0 = (ph0 == 0u) ? K0_0 : K0_2;
+    uint k1_0 = (ph0 == 0u) ? K1_0 : K1_2;
+    uint k0_1 = (ph0 == 0u) ? K0_1 : K0_3;
+    uint k1_1 = (ph0 == 0u) ? K1_1 : K1_3;
+#elif CODE_ID == 5
+    uint e0 = 28u * r + 7u;
+    uint w0i = (e0 - 1u) >> 5u;
+    uint i0 = half_base + ((w0i == 0u) ? 13u : (w0i - 1u));
+    uint i1 = half_base + w0i;
+    uint i2 = half_base + ((w0i == 13u) ? 0u : (w0i + 1u));
+    uint s0 = ((w0i + 1u) << 5u) - e0;
+    uint l0 = 32u - s0;
+    bool c1 = (s0 >= 7u);  uint s1 = c1 ? (s0 - 7u)  : (s0 + 25u); uint l1 = 32u - s1;
+    bool c2 = (s0 >= 14u); uint s2 = c2 ? (s0 - 14u) : (s0 + 18u); uint l2 = 32u - s2;
+    bool c3 = (s0 >= 21u); uint s3 = c3 ? (s0 - 21u) : (s0 + 11u); uint l3 = 32u - s3;
+#endif
+
+    coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC[MT][NT];
+    for (int im = 0; im < MT; ++im) {
+        for (int jn = 0; jn < NT; ++jn) {
+            matC[im][jn] = coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+        }
+    }
+
+    uint total_w_rows = uint(NT * 16);
+    uint n_threads = uint(32 * WAVES_M);
+    uint k4 = pc.K >> 2u;
+    uint dst = r << 4u;
+
+    for (uint tk = 0u; tk < tiles_k; ++tk) {
+        uint row_base = tk * tiles_n;
+        // Every iteration of wr covers 8 full tiles (128 threads = 8x16 rows)!
+        for (uint wr = tid; wr < total_w_rows; wr += n_threads) {
+            uint tnl = wr >> 4u;
+            uint tn = tn0 + tnl;
+            uint wr_raw = (tn < tiles_n && r < W_TILE) ? streams[(row_base + tn) * W_TILE + r] : 0u;
+            uint w0 = subgroupShuffle(wr_raw, i0);
+            uint w1 = subgroupShuffle(wr_raw, i1);
+            uint w2 = subgroupShuffle(wr_raw, i2);
+            if (tn < tiles_n) {
+#if CODE_ID == 3 || CODE_ID == 4
+                uint x0 = (w0 << l0) | (w1 >> s0);
+                uint x1 = (s1 == 0u) ? (c1 ? w1 : w2) : (((c1 ? w0 : w1) << l1) | ((c1 ? w1 : w2) >> s1));
+                write_p4(tnl, dst + 0u,  nib4(x0 * k0_0));
+                write_p4(tnl, dst + 4u,  nib4(x0 * k1_0));
+                write_p4(tnl, dst + 8u,  nib4(x1 * k0_1));
+                write_p4(tnl, dst + 12u, nib4(x1 * k1_1));
+#elif CODE_ID == 5
+                uint x0 = (s0 == 0u) ? w1 : ((w0 << l0) | (w1 >> s0));
+                uint x1 = (s1 == 0u) ? (c1 ? w1 : w2) : (((c1 ? w0 : w1) << l1) | ((c1 ? w1 : w2) >> s1));
+                uint x2 = (s2 == 0u) ? (c2 ? w1 : w2) : (((c2 ? w0 : w1) << l2) | ((c2 ? w1 : w2) >> s2));
+                uint x3 = (s3 == 0u) ? (c3 ? w1 : w2) : (((c3 ? w0 : w1) << l3) | ((c3 ? w1 : w2) >> s3));
+                write_p4(tnl, dst + 0u,  nib4(x0 * K0_0));
+                write_p4(tnl, dst + 4u,  nib4(x1 * K0_1));
+                write_p4(tnl, dst + 8u,  nib4(x2 * K0_2));
+                write_p4(tnl, dst + 12u, nib4(x3 * K0_3));
+#endif
+            } else {
+                for (uint c = 0u; c < 16u; ++c) sW[tnl][dst + c] = int8_t(0);
+            }
+        }
+
+        for (int im = 0; im < MT; ++im) {
+            uint xm_idx = wid * uint(MT) + uint(im);
+            uint m_tile = m_wg + xm_idx * 16u;
+            uint p0 = 0u, p1 = 0u;
+            if (m_tile < pc.M) {
+                uint r0 = lane >> 2u, g0 = lane & 3u;
+                uint r1 = r0 + 8u;
+                if (m_tile + r0 < pc.M) p0 = x_q8_u32[(m_tile + r0) * k4 + (tk << 2u) + g0];
+                if (m_tile + r1 < pc.M) p1 = x_q8_u32[(m_tile + r1) * k4 + (tk << 2u) + g0];
+            }
+            uint d0 = lane << 2u;
+            uint d1 = d0 + 128u;
+            sX[xm_idx][d0 + 0u] = int8_t(bitfieldExtract(int(p0), 0,  8));
+            sX[xm_idx][d0 + 1u] = int8_t(bitfieldExtract(int(p0), 8,  8));
+            sX[xm_idx][d0 + 2u] = int8_t(bitfieldExtract(int(p0), 16, 8));
+            sX[xm_idx][d0 + 3u] = int8_t(bitfieldExtract(int(p0), 24, 8));
+            sX[xm_idx][d1 + 0u] = int8_t(bitfieldExtract(int(p1), 0,  8));
+            sX[xm_idx][d1 + 1u] = int8_t(bitfieldExtract(int(p1), 8,  8));
+            sX[xm_idx][d1 + 2u] = int8_t(bitfieldExtract(int(p1), 16, 8));
+            sX[xm_idx][d1 + 3u] = int8_t(bitfieldExtract(int(p1), 24, 8));
+        }
+
+        barrier();
+
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA[MT];
+        for (int im = 0; im < MT; ++im) {
+            coopMatLoad(matA[im], sX[wid * uint(MT) + uint(im)], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        for (int jn = 0; jn < NT; ++jn) {
+            coopmat<int8_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+            coopMatLoad(matB, sW[jn], 0u, 16u, gl_CooperativeMatrixLayoutColumnMajor);
+            for (int im = 0; im < MT; ++im) {
+                matC[im][jn] = coopMatMulAdd(matA[im], matB, matC[im][jn]);
+            }
+        }
+
+        barrier();
+    }
+
+    for (int im = 0; im < MT; ++im) {
+        uint m_tile = m_wg + (wid * uint(MT) + uint(im)) * 16u;
+        if (m_tile >= pc.M) break;
+        for (int jn = 0; jn < NT; ++jn) {
+            uint tn = tn0 + uint(jn);
+            if (tn >= tiles_n) break;
+            coopMatStore(matC[im][jn], sOut[wid], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            memoryBarrierShared();
+            subgroupBarrier();
+            for (uint i = lane; i < 256u; i += 32u) {
+                uint mr = i >> 4u, nc = i & 15u;
+                uint gm = m_tile + mr;
+                if (gm < pc.M) {
+                    uint row = (tn << 4u) + nc;
+                    float scale = (pc.s_row_is_f32 != 0u)
+                        ? uintBitsToFloat(s_row_u32[row])
+                        : (((row & 1u) == 0u) ? unpackHalf2x16(s_row_u32[row >> 1u]).x : unpackHalf2x16(s_row_u32[row >> 1u]).y);
+                    float dot_corr = float(sOut[wid][i]) + BIAS * float(x_qsum[gm]);
+                    y_out[gm * pc.N + row] = dot_corr * (pc.unit * x_scale[gm] * scale);
+                }
+            }
+            subgroupBarrier();
+        }
+    }
+}

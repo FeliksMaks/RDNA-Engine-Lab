@@ -25,10 +25,15 @@ build fq6_dot4_tpb2.spv -DCODE_ID=14 -DKGROUPS=8 -DTILES_PER_BLK=2 -DUSE_DOT4=1 
 build fq6_dot4_tpb2_u2.spv -DCODE_ID=14 -DKGROUPS=8 -DTILES_PER_BLK=2 -DUSE_DOT4=1 -DUNROLL=2 shaders/fitq2_row_v2.comp
 # Additional FITQ 2.0 codes (Ling-3.3-flash coverage: fq0p5..fq2, fq4p5, fq5p5)
 # Per-code optimal KGROUPS (sliding-window row4 + branchless get_k0/get_k1)
-for c in 0 1 2 3 4 5 6; do
+for c in 0 1 2 6; do
   build c${c}_dot4.spv     -DCODE_ID=$c -DKGROUPS=8 -DTILES_PER_BLK=1 -DUSE_DOT4=1 -DUNROLL=1 shaders/fitq2_row_v2.comp
   build i8_w4m2n8_c${c}.spv -DCODE_ID=$c -DWAVES_M=4 -DMT=2 -DNT=8 shaders/fitq2_prefill_wmma_int8.comp
   build i8_w4m2n4_c${c}.spv -DCODE_ID=$c -DWAVES_M=4 -DMT=2 -DNT=4 shaders/fitq2_prefill_wmma_int8.comp
+done
+for c in 3 4 5; do
+  build c${c}_dot4.spv     -DCODE_ID=$c -DKGROUPS=8 -DTILES_PER_BLK=1 -DUSE_DOT4=1 -DUNROLL=1 shaders/fitq2_row_v2.comp
+  build i8_w4m2n8_c${c}.spv -DCODE_ID=$c -DWAVES_M=4 -DMT=2 -DNT=8 shaders/fitq2_prefill_wmma_i8_v2.comp
+  build i8_w4m2n4_c${c}.spv -DCODE_ID=$c -DWAVES_M=4 -DMT=2 -DNT=4 shaders/fitq2_prefill_wmma_i8_v2.comp
 done
 for c in 11 13; do
   build c${c}_dot4.spv     -DCODE_ID=$c -DKGROUPS=16 -DTILES_PER_BLK=1 -DUSE_DOT4=1 -DUNROLL=1 shaders/fitq2_row_v2.comp
