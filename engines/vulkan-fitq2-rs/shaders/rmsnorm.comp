@@ -1,0 +1,37 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+
+// Universal Vulkan RMSNorm (single workgroup of 256 threads for K <= 16384)
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer XBuf { float x[]; };
+layout(std430, binding = 1) readonly  buffer WBuf { float w[]; };
+layout(std430, binding = 2) writeonly buffer YBuf { float y[]; };
+
+layout(push_constant) uniform PC {
+    uint N;
+    float eps;
+} pc;
+
+shared float s_sum[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float ss = 0.0;
+    for (uint i = tid; i < pc.N; i += 256u) {
+        float v = x[i];
+        ss += v * v;
+    }
+    float sg_sum = subgroupAdd(ss);
+    if (subgroupElect()) {
+        s_sum[gl_SubgroupID] = sg_sum;
+    }
+    barrier();
+    float tot = 0.0;
+    for (uint s = 0u; s < gl_NumSubgroups; ++s) tot += s_sum[s];
+    float rstd = inversesqrt(tot / float(pc.N) + pc.eps);
+    for (uint i = tid; i < pc.N; i += 256u) {
+        y[i] = (x[i] * rstd) * w[i];
+    }
+}

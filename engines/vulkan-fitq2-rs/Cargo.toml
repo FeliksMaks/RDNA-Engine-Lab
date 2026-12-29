@@ -1,0 +1,9 @@
+[package]
+name = "vulkan-fitq2-rs"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Universal cross-vendor Rust + Vulkan FITQ 2.0 compute runner/benchmark (RDNA 3/3.5, NVIDIA, Intel)"
+
+[dependencies]
+ash = { version = "0.38", default-features = false, features = ["loaded"] }

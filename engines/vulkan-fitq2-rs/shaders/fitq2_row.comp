@@ -1,0 +1,185 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable
+
+// Universal Vulkan FITQ 2.0 `row_owner` GEMV — fq4 (code 10) & fq6 (code 14)
+// Direct SPIR-V port of our verified 617-685 GB/s RDNA 3 HIP `row_owner` kernel!
+// Specialize via `-DCODE_ID=10` (fq4) or `-DCODE_ID=14` (fq6), and `-DKGROUPS=16` or `4`.
+// 1 thread owns all 4 groups (cg=0..3) of row `r` inside a 16x16 input-major tile ->
+//   4x fewer global loads, zero subgroup shuffle, algebraic `- CENTRE * acc_x`, zero barriers in loop!
+
+#ifndef CODE_ID
+#define CODE_ID 10
+#endif
+#ifndef KGROUPS
+#define KGROUPS 16
+#endif
+#ifndef TILES_PER_BLK
+#define TILES_PER_BLK 1
+#endif
+
+layout(local_size_x = 16 * TILES_PER_BLK * KGROUPS, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer StreamsBuf { uint streams[]; };
+layout(std430, binding = 1) readonly buffer SRowBuf    { uint s_row_u32[]; }; // F32 or packed F16 pairs
+layout(std430, binding = 2) readonly buffer XRotBuf    { vec4 x_rot4[]; };
+layout(std430, binding = 3) writeonly buffer YOutBuf   { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint N;
+    uint K;
+    uint s_row_is_f32;
+    float unit;
+} pc;
+
+const uint K0[4] = uint[4](0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u);
+const uint K1[4] = uint[4](0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u);
+
+#if CODE_ID == 10
+const uint W_TILE = 32u;
+const float CENTRE = 28.5;
+#elif CODE_ID == 14
+const uint W_TILE = 48u;
+const float CENTRE = 120.0;
+#elif CODE_ID == 7
+const uint W_TILE = 20u;
+const float CENTRE = 22.5;
+#elif CODE_ID == 8
+const uint W_TILE = 24u;
+const float CENTRE = 19.0;
+#elif CODE_ID == 9
+const uint W_TILE = 28u;
+const float CENTRE = 21.0;
+#endif
+
+uint nib4(uint u) {
+    return (u & 0x0F0F0F0Fu) + ((u >> 4u) & 0x0F0F0F0Fu);
+}
+
+uint alignbit(uint hi, uint lo, uint sh) {
+    return (sh == 0u) ? lo : ((hi << (32u - sh)) | (lo >> sh));
+}
+
+float load_sr(uint row) {
+    if (pc.s_row_is_f32 != 0u) {
+        return uintBitsToFloat(s_row_u32[row]);
+    }
+    vec2 pair = unpackHalf2x16(s_row_u32[row >> 1u]);
+    return ((row & 1u) == 0u) ? pair.x : pair.y;
+}
+
+uint decode_fq4(uint wp, uint wc, uint wf, uint ph) {
+    uint x = alignbit(wp, wc, 24u - (ph << 3u));
+    uint c = nib4(x * K0[ph]) + ((x * K1[ph]) & 0x0F0F0F0Fu);
+    uint f = (wf >> (ph << 1u)) & 0x03030303u;
+    return c + (f << 2u);
+}
+
+uint decode_fq6(uint wp, uint wc, uint wf, uint ph) {
+    uint x = alignbit(wp, wc, 24u - (ph << 3u));
+    uint c = nib4(x * K0[ph]) + nib4(x * K1[ph]);
+    uint f = (wf >> ((ph & 1u) << 2u)) & 0x0F0F0F0Fu;
+    return 3u * c + (f << 2u);
+}
+
+uint decode_step_generic(uint base, uint t) {
+#if CODE_ID == 7
+    uint end = 10u * (t + 1u);
+    uint w = (end - 1u) >> 5u;
+    uint prev = (w == 0u) ? 19u : (w - 1u);
+    uint x = alignbit(streams[base + prev], streams[base + w], ((w + 1u) << 5u) - end);
+    uint ph = t & 3u;
+    return nib4(x * K0[ph]) + ((x * K1[ph]) & 0x0F0F0F0Fu);
+#elif CODE_ID == 8
+    uint w = t >> 2u;
+    uint prev = (w == 0u) ? 15u : (w - 1u);
+    uint x = alignbit(streams[base + prev], streams[base + w], 24u - ((t & 3u) << 3u));
+    uint f = (streams[base + 16u + (t >> 3u)] >> (t & 7u)) & 0x01010101u;
+    return nib4(x * K0[t & 3u]) + (f << 3u);
+#elif CODE_ID == 9
+    uint end = 6u * (t + 1u);
+    uint w = (end - 1u) >> 5u;
+    uint prev = (w == 0u) ? 11u : (w - 1u);
+    uint x = alignbit(streams[base + prev], streams[base + w], ((w + 1u) << 5u) - end) & 0x00FFFFFFu;
+    uint f = (streams[base + 12u + (t >> 2u)] >> ((t & 3u) << 1u)) & 0x03030303u;
+    return nib4(x * K0[t & 3u]) + (f << 2u);
+#else
+    return 0u;
+#endif
+}
+
+shared float smem[KGROUPS][16 * TILES_PER_BLK];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint TP = 16u * TILES_PER_BLK;
+    uint kg = tid / TP;
+    uint rem = tid % TP;
+    uint local_tn = rem >> 4u;
+    uint r = rem & 15u;
+    uint tn = gl_WorkGroupID.x * TILES_PER_BLK + local_tn;
+    uint tiles_n = pc.N >> 4u;
+    uint tiles_k = pc.K >> 4u;
+    bool valid = (tn < tiles_n);
+
+    uint stride = tiles_n * W_TILE;
+    uint base = (kg * tiles_n + tn) * W_TILE;
+    uint prev_idx = (r == 0u) ? 15u : (r - 1u);
+    uint t0 = r << 2u;
+
+    float aq = 0.0;
+    float ax = 0.0;
+    if (valid) {
+        for (uint tk = kg; tk < tiles_k; tk += KGROUPS) {
+            uint xb = tk << 2u;
+            vec4 x0 = x_rot4[xb];
+            vec4 x1 = x_rot4[xb + 1u];
+            vec4 x2 = x_rot4[xb + 2u];
+            vec4 x3 = x_rot4[xb + 3u];
+            ax += (x0.x + x0.y + x0.z + x0.w) + (x1.x + x1.y + x1.z + x1.w)
+                + (x2.x + x2.y + x2.z + x2.w) + (x3.x + x3.y + x3.z + x3.w);
+
+#if CODE_ID == 10
+            uint wp = streams[base + prev_idx];
+            uint wc = streams[base + r];
+            uint wf = streams[base + 16u + r];
+            uint p0 = decode_fq4(wp, wc, wf, 0u);
+            uint p1 = decode_fq4(wp, wc, wf, 1u);
+            uint p2 = decode_fq4(wp, wc, wf, 2u);
+            uint p3 = decode_fq4(wp, wc, wf, 3u);
+#elif CODE_ID == 14
+            uint wp = streams[base + prev_idx];
+            uint wc = streams[base + r];
+            uint wf0 = streams[base + 16u + (r << 1u)];
+            uint wf1 = streams[base + 16u + (r << 1u) + 1u];
+            uint p0 = decode_fq6(wp, wc, wf0, 0u);
+            uint p1 = decode_fq6(wp, wc, wf0, 1u);
+            uint p2 = decode_fq6(wp, wc, wf1, 2u);
+            uint p3 = decode_fq6(wp, wc, wf1, 3u);
+#else
+            uint p0 = decode_step_generic(base, t0);
+            uint p1 = decode_step_generic(base, t0 + 1u);
+            uint p2 = decode_step_generic(base, t0 + 2u);
+            uint p3 = decode_step_generic(base, t0 + 3u);
+#endif
+            aq += float(p0 & 255u) * x0.x + float((p0 >> 8u) & 255u) * x0.y
+                + float((p0 >> 16u) & 255u) * x0.z + float(p0 >> 24u) * x0.w
+                + float(p1 & 255u) * x1.x + float((p1 >> 8u) & 255u) * x1.y
+                + float((p1 >> 16u) & 255u) * x1.z + float(p1 >> 24u) * x1.w
+                + float(p2 & 255u) * x2.x + float((p2 >> 8u) & 255u) * x2.y
+                + float((p2 >> 16u) & 255u) * x2.z + float(p2 >> 24u) * x2.w
+                + float(p3 & 255u) * x3.x + float((p3 >> 8u) & 255u) * x3.y
+                + float((p3 >> 16u) & 255u) * x3.z + float(p3 >> 24u) * x3.w;
+            base += stride * KGROUPS;
+        }
+    }
+    smem[kg][rem] = aq - CENTRE * ax;
+    barrier();
+    if (kg == 0u && valid) {
+        float s = 0.0;
+        for (uint i = 0u; i < KGROUPS; ++i) s += smem[i][rem];
+        uint row = (tn << 4u) + r;
+        y_out[row] = (s * pc.unit) * load_sr(row);
+    }
+}

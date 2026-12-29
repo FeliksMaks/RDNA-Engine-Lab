@@ -1,0 +1,368 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
+#extension GL_EXT_integer_dot_product : enable
+
+// Universal cross-vendor Vulkan FITQ 2.0 `row_owner` v2 (AMD RADV/AMDVLK, NVIDIA, Intel)
+// Supports ALL 6 Hy4.1 / NemoChonk packed codes:
+//   7  = fq2p5  (W=20, C=22.5,  q in [0, 45]  -> exact signed int8)
+//   8  = fq3    (W=24, C=19.0,  q in [0, 38]  -> exact signed int8)
+//   9  = fq3p5  (W=28, C=21.0,  q in [0, 42]  -> exact signed int8)
+//   10 = fq4    (W=32, C=28.5,  q in [0, 57]  -> exact signed int8)
+//   12 = fq5    (W=40, C=114.5, q in [0, 229] -> XOR 0x80808080, C_S8 = -13.5)
+//   14 = fq6    (W=48, C=120.0, q in [0, 240] -> XOR 0x80808080, C_S8 = -8.0)
+
+#ifndef CODE_ID
+#define CODE_ID 10
+#endif
+#ifndef KGROUPS
+#define KGROUPS 16
+#endif
+#ifndef TILES_PER_BLK
+#define TILES_PER_BLK 1
+#endif
+#ifndef USE_DOT4
+#define USE_DOT4 0
+#endif
+#ifndef UNROLL
+#define UNROLL 1
+#endif
+
+layout(local_size_x = 16 * TILES_PER_BLK * KGROUPS, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer StreamsBuf { uint streams[]; };
+layout(std430, binding = 1) readonly buffer SRowBuf    { uint s_row_u32[]; };
+#if USE_DOT4
+layout(std430, binding = 2) readonly buffer XQ8Buf     { ivec4 x_q8_4[]; };
+layout(std430, binding = 4) readonly buffer XScaleBuf  { float x_scale[]; };
+layout(std430, binding = 5) readonly buffer XQSumBuf   { int x_qsum[]; };
+#else
+layout(std430, binding = 2) readonly buffer XRotBuf    { vec4 x_rot4[]; };
+#endif
+layout(std430, binding = 3) writeonly buffer YOutBuf   { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint N;
+    uint K;
+    uint s_row_is_f32;
+    float unit;
+} pc;
+
+const uint K0[4] = uint[4](0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u);
+const uint K1[4] = uint[4](0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u);
+
+#if CODE_ID == 7
+const uint W_TILE = 20u;
+const float CENTRE = 22.5;
+const bool NEED_XOR128 = false;
+#elif CODE_ID == 8
+const uint W_TILE = 24u;
+const float CENTRE = 19.0;
+const bool NEED_XOR128 = false;
+#elif CODE_ID == 9
+const uint W_TILE = 28u;
+const float CENTRE = 21.0;
+const bool NEED_XOR128 = false;
+#elif CODE_ID == 10
+const uint W_TILE = 32u;
+const float CENTRE = 28.5;
+const bool NEED_XOR128 = false;
+#elif CODE_ID == 12
+const uint W_TILE = 40u;
+const float CENTRE = 114.5;
+const bool NEED_XOR128 = true;
+#elif CODE_ID == 14
+const uint W_TILE = 48u;
+const float CENTRE = 120.0;
+const bool NEED_XOR128 = true;
+#else
+#error "Unsupported CODE_ID"
+#endif
+
+const float CENTRE_DOT4 = NEED_XOR128 ? (CENTRE - 128.0) : CENTRE;
+
+uint nib4(uint u) {
+    return (u & 0x0F0F0F0Fu) + ((u >> 4u) & 0x0F0F0F0Fu);
+}
+
+uint align_r(uint wp, uint wc, uint sh) {
+    return (sh == 0u) ? wc : ((wp << (32u - sh)) | (wc >> sh));
+}
+
+float load_sr(uint row) {
+    if (pc.s_row_is_f32 != 0u) return uintBitsToFloat(s_row_u32[row]);
+    vec2 pair = unpackHalf2x16(s_row_u32[row >> 1u]);
+    return ((row & 1u) == 0u) ? pair.x : pair.y;
+}
+
+uint decode_step_generic(uint base, uint t) {
+#if CODE_ID == 7
+    uint end = 10u * (t + 1u);
+    uint w = (end - 1u) >> 5u;
+    uint prev = (w == 0u) ? 19u : (w - 1u);
+    uint sh = ((w + 1u) << 5u) - end;
+    uint x = align_r(streams[base + prev], streams[base + w], sh);
+    uint ph = t & 3u;
+    return nib4(x * K0[ph]) + ((x * K1[ph]) & 0x0F0F0F0Fu);
+#elif CODE_ID == 8
+    uint w = t >> 2u;
+    uint prev = (w == 0u) ? 15u : (w - 1u);
+    uint ph = t & 3u;
+    uint x = align_r(streams[base + prev], streams[base + w], 24u - (ph << 3u));
+    uint c = nib4(x * K0[ph]);
+    uint f = (streams[base + 16u + (t >> 3u)] >> (t & 7u)) & 0x01010101u;
+    return c + (f << 3u);
+#elif CODE_ID == 9
+    uint end = 6u * (t + 1u);
+    uint w = (end - 1u) >> 5u;
+    uint prev = (w == 0u) ? 11u : (w - 1u);
+    uint sh = ((w + 1u) << 5u) - end;
+    uint x = align_r(streams[base + prev], streams[base + w], sh) & 0x00FFFFFFu;
+    uint ph = t & 3u;
+    uint c = nib4(x * K0[ph]);
+    uint f = (streams[base + 12u + (t >> 2u)] >> (ph << 1u)) & 0x03030303u;
+    return c + (f << 2u);
+#elif CODE_ID == 10
+    uint w = t >> 2u;
+    uint prev = (w == 0u) ? 15u : (w - 1u);
+    uint ph = t & 3u;
+    uint x = align_r(streams[base + prev], streams[base + w], 24u - (ph << 3u));
+    uint c = nib4(x * K0[ph]) + ((x * K1[ph]) & 0x0F0F0F0Fu);
+    uint f = (streams[base + 16u + (t >> 2u)] >> (ph << 1u)) & 0x03030303u;
+    return c + (f << 2u);
+#elif CODE_ID == 12
+    uint w = t >> 2u;
+    uint prev = (w == 0u) ? 15u : (w - 1u);
+    uint ph4 = t & 3u;
+    uint x = align_r(streams[base + prev], streams[base + w], 24u - (ph4 << 3u));
+    uint c = nib4(x * K0[ph4]) + ((x * K1[ph4]) & 0x0F0F0F0Fu);
+    uint g = t >> 3u;
+    uint ph = t & 7u;
+    uint fb = base + 16u + 3u * g;
+    uint w0 = streams[fb];
+    uint w1 = streams[fb + 1u];
+    uint f;
+    if (ph < 6u) {
+        uint src = (ph < 2u) ? w0 : ((ph < 4u) ? w1 : streams[fb + 2u]);
+        f = (src >> ((ph & 1u) != 0u ? 3u : 0u)) & 0x07070707u;
+    } else {
+        uint w2 = streams[fb + 2u];
+        f = (ph == 6u) ? (((w0 >> 6u) & 0x03030303u) | ((w1 >> 4u) & 0x04040404u))
+                       : (((w1 >> 7u) & 0x01010101u) | ((w2 >> 5u) & 0x06060606u));
+    }
+    return (c << 2u) + 7u * f;
+#elif CODE_ID == 14
+    uint w = t >> 2u;
+    uint prev = (w == 0u) ? 15u : (w - 1u);
+    uint ph4 = t & 3u;
+    uint x = align_r(streams[base + prev], streams[base + w], 24u - (ph4 << 3u));
+    uint c = nib4(x * K0[ph4]) + nib4(x * K1[ph4]);
+    uint f = (streams[base + 16u + (t >> 1u)] >> ((t & 1u) << 2u)) & 0x0F0F0F0Fu;
+    return 3u * c + (f << 2u);
+#endif
+}
+
+// Fast branchless 4-step decode for byte-aligned coarse rings (fq3, fq4, fq5, fq6)
+void decode_row4(uint base, uint r, out uint p0, out uint p1, out uint p2, out uint p3) {
+#if CODE_ID == 8
+    uint prev_idx = (r == 0u) ? 15u : (r - 1u);
+    uint wp = streams[base + prev_idx];
+    uint wc = streams[base + r];
+    uint wf = streams[base + 16u + (r >> 1u)];
+    uint fsh = ((r & 1u) << 2u);
+    p0 = nib4(((wp << 8u)  | (wc >> 24u)) * K0[0]) + (((wf >> (fsh + 0u)) & 0x01010101u) << 3u);
+    p1 = nib4(((wp << 16u) | (wc >> 16u)) * K0[1]) + (((wf >> (fsh + 1u)) & 0x01010101u) << 3u);
+    p2 = nib4(((wp << 24u) | (wc >> 8u))  * K0[2]) + (((wf >> (fsh + 2u)) & 0x01010101u) << 3u);
+    p3 = nib4(wc * K0[3])                          + (((wf >> (fsh + 3u)) & 0x01010101u) << 3u);
+#elif CODE_ID == 10
+    uint prev_idx = (r == 0u) ? 15u : (r - 1u);
+    uint wp = streams[base + prev_idx];
+    uint wc = streams[base + r];
+    uint wf = streams[base + 16u + r];
+    uint x0 = (wp << 8u)  | (wc >> 24u);
+    uint x1 = (wp << 16u) | (wc >> 16u);
+    uint x2 = (wp << 24u) | (wc >> 8u);
+    uint x3 = wc;
+    p0 = nib4(x0 * K0[0]) + ((x0 * K1[0]) & 0x0F0F0F0Fu) + (((wf >> 0u) & 0x03030303u) << 2u);
+    p1 = nib4(x1 * K0[1]) + ((x1 * K1[1]) & 0x0F0F0F0Fu) + (((wf >> 2u) & 0x03030303u) << 2u);
+    p2 = nib4(x2 * K0[2]) + ((x2 * K1[2]) & 0x0F0F0F0Fu) + (((wf >> 4u) & 0x03030303u) << 2u);
+    p3 = nib4(x3 * K0[3]) + ((x3 * K1[3]) & 0x0F0F0F0Fu) + (((wf >> 6u) & 0x03030303u) << 2u);
+#elif CODE_ID == 14
+    uint prev_idx = (r == 0u) ? 15u : (r - 1u);
+    uint wp = streams[base + prev_idx];
+    uint wc = streams[base + r];
+    uint wf0 = streams[base + 16u + (r << 1u)];
+    uint wf1 = streams[base + 16u + (r << 1u) + 1u];
+    uint x0 = (wp << 8u)  | (wc >> 24u);
+    uint x1 = (wp << 16u) | (wc >> 16u);
+    uint x2 = (wp << 24u) | (wc >> 8u);
+    uint x3 = wc;
+    p0 = 3u * (nib4(x0 * K0[0]) + nib4(x0 * K1[0])) + ((wf0 & 0x0F0F0F0Fu) << 2u);
+    p1 = 3u * (nib4(x1 * K0[1]) + nib4(x1 * K1[1])) + (((wf0 >> 4u) & 0x0F0F0F0Fu) << 2u);
+    p2 = 3u * (nib4(x2 * K0[2]) + nib4(x2 * K1[2])) + ((wf1 & 0x0F0F0F0Fu) << 2u);
+    p3 = 3u * (nib4(x3 * K0[3]) + nib4(x3 * K1[3])) + (((wf1 >> 4u) & 0x0F0F0F0Fu) << 2u);
+#elif CODE_ID == 12
+    uint prev_idx = (r == 0u) ? 15u : (r - 1u);
+    uint wp = streams[base + prev_idx];
+    uint wc = streams[base + r];
+    uint x0 = (wp << 8u)  | (wc >> 24u);
+    uint x1 = (wp << 16u) | (wc >> 16u);
+    uint x2 = (wp << 24u) | (wc >> 8u);
+    uint x3 = wc;
+    uint c0 = nib4(x0 * K0[0]) + ((x0 * K1[0]) & 0x0F0F0F0Fu);
+    uint c1 = nib4(x1 * K0[1]) + ((x1 * K1[1]) & 0x0F0F0F0Fu);
+    uint c2 = nib4(x2 * K0[2]) + ((x2 * K1[2]) & 0x0F0F0F0Fu);
+    uint c3 = nib4(x3 * K0[3]) + ((x3 * K1[3]) & 0x0F0F0F0Fu);
+    uint fb = base + 16u + 3u * (r >> 1u);
+    uint f0, f1, f2, f3;
+    if ((r & 1u) == 0u) {
+        uint w0 = streams[fb];
+        uint w1 = streams[fb + 1u];
+        f0 = w0 & 0x07070707u;
+        f1 = (w0 >> 3u) & 0x07070707u;
+        f2 = w1 & 0x07070707u;
+        f3 = (w1 >> 3u) & 0x07070707u;
+    } else {
+        uint w0 = streams[fb];
+        uint w1 = streams[fb + 1u];
+        uint w2 = streams[fb + 2u];
+        f0 = w2 & 0x07070707u;
+        f1 = (w2 >> 3u) & 0x07070707u;
+        f2 = ((w0 >> 6u) & 0x03030303u) | ((w1 >> 4u) & 0x04040404u);
+        f3 = ((w1 >> 7u) & 0x01010101u) | ((w2 >> 5u) & 0x06060606u);
+    }
+    p0 = (c0 << 2u) + 7u * f0;
+    p1 = (c1 << 2u) + 7u * f1;
+    p2 = (c2 << 2u) + 7u * f2;
+    p3 = (c3 << 2u) + 7u * f3;
+#elif CODE_ID == 7
+    uint a = (40u * r + 9u) >> 5u;
+    uint w0 = streams[base + ((a == 0u) ? 19u : (a - 1u))];
+    uint w1 = streams[base + a];
+    uint w2 = streams[base + ((a == 19u) ? 0u : (a + 1u))];
+    uint s0 = (22u - ((r & 3u) << 3u)) & 31u;
+    uint x0 = (w0 << (32u - s0)) | (w1 >> s0);
+    uint c1 = (s0 >= 10u) ? 1u : 0u;
+    uint s1 = (c1 != 0u) ? (s0 - 10u) : (s0 + 22u);
+    uint x1 = (((c1 != 0u) ? w0 : w1) << (32u - s1)) | (((c1 != 0u) ? w1 : w2) >> s1);
+    uint c2 = (s0 >= 20u) ? 1u : 0u;
+    uint s2 = (c2 != 0u) ? (s0 - 20u) : (s0 + 12u);
+    uint x2 = (((c2 != 0u) ? w0 : w1) << (32u - s2)) | (((c2 != 0u) ? w1 : w2) >> s2);
+    uint s3 = s0 + 2u;
+    uint x3 = (s0 == 30u) ? w1 : ((w1 << (32u - s3)) | (w2 >> s3));
+    p0 = nib4(x0 * K0[0]) + ((x0 * K1[0]) & 0x0F0F0F0Fu);
+    p1 = nib4(x1 * K0[1]) + ((x1 * K1[1]) & 0x0F0F0F0Fu);
+    p2 = nib4(x2 * K0[2]) + ((x2 * K1[2]) & 0x0F0F0F0Fu);
+    p3 = nib4(x3 * K0[3]) + ((x3 * K1[3]) & 0x0F0F0F0Fu);
+#elif CODE_ID == 9
+    uint a = (24u * r + 5u) >> 5u;
+    uint w0 = streams[base + ((a == 0u) ? 11u : (a - 1u))];
+    uint w1 = streams[base + a];
+    uint w2 = streams[base + ((a == 11u) ? 0u : (a + 1u))];
+    uint wf = streams[base + 12u + r];
+    uint s0 = (26u + ((r & 3u) << 3u)) & 31u;
+    uint x0 = (w0 << (32u - s0)) | (w1 >> s0);
+    uint c1 = (s0 >= 6u) ? 1u : 0u;
+    uint s1 = (c1 != 0u) ? (s0 - 6u) : (s0 + 26u);
+    uint x1 = (((c1 != 0u) ? w0 : w1) << (32u - s1)) | (((c1 != 0u) ? w1 : w2) >> s1);
+    uint c2 = (s0 >= 12u) ? 1u : 0u;
+    uint s2 = (c2 != 0u) ? (s0 - 12u) : (s0 + 20u);
+    uint x2 = (((c2 != 0u) ? w0 : w1) << (32u - s2)) | (((c2 != 0u) ? w1 : w2) >> s2);
+    uint c3 = (s0 >= 18u) ? 1u : 0u;
+    uint s3 = (c3 != 0u) ? (s0 - 18u) : (s0 + 14u);
+    uint x3 = (s0 == 18u) ? w1 : ((((c3 != 0u) ? w0 : w1) << (32u - s3)) | (((c3 != 0u) ? w1 : w2) >> s3));
+    x0 &= 0x00FFFFFFu; x1 &= 0x00FFFFFFu; x2 &= 0x00FFFFFFu; x3 &= 0x00FFFFFFu;
+    p0 = nib4(x0 * K0[0]) + (((wf >> 0u) & 0x03030303u) << 2u);
+    p1 = nib4(x1 * K0[1]) + (((wf >> 2u) & 0x03030303u) << 2u);
+    p2 = nib4(x2 * K0[2]) + (((wf >> 4u) & 0x03030303u) << 2u);
+    p3 = nib4(x3 * K0[3]) + (((wf >> 6u) & 0x03030303u) << 2u);
+#else
+    uint t0 = r << 2u;
+    p0 = decode_step_generic(base, t0);
+    p1 = decode_step_generic(base, t0 + 1u);
+    p2 = decode_step_generic(base, t0 + 2u);
+    p3 = decode_step_generic(base, t0 + 3u);
+#endif
+}
+
+float accum_tile(uint base, uint r, uint tk) {
+    uint p0, p1, p2, p3;
+    decode_row4(base, r, p0, p1, p2, p3);
+#if USE_DOT4
+    ivec4 xq = x_q8_4[tk];
+    if (NEED_XOR128) {
+        p0 ^= 0x80808080u;
+        p1 ^= 0x80808080u;
+        p2 ^= 0x80808080u;
+        p3 ^= 0x80808080u;
+    }
+    int d = 0;
+    d += dotPacked4x8EXT(int(p0), xq.x);
+    d += dotPacked4x8EXT(int(p1), xq.y);
+    d += dotPacked4x8EXT(int(p2), xq.z);
+    d += dotPacked4x8EXT(int(p3), xq.w);
+    return (float(d) - CENTRE_DOT4 * float(x_qsum[tk])) * x_scale[tk];
+#else
+    uint xb = tk << 2u;
+    vec4 xv0 = x_rot4[xb];
+    vec4 xv1 = x_rot4[xb + 1u];
+    vec4 xv2 = x_rot4[xb + 2u];
+    vec4 xv3 = x_rot4[xb + 3u];
+    float aq = float(p0 & 255u) * xv0.x + float((p0 >> 8u) & 255u) * xv0.y
+             + float((p0 >> 16u) & 255u) * xv0.z + float(p0 >> 24u) * xv0.w
+             + float(p1 & 255u) * xv1.x + float((p1 >> 8u) & 255u) * xv1.y
+             + float((p1 >> 16u) & 255u) * xv1.z + float(p1 >> 24u) * xv1.w
+             + float(p2 & 255u) * xv2.x + float((p2 >> 8u) & 255u) * xv2.y
+             + float((p2 >> 16u) & 255u) * xv2.z + float(p2 >> 24u) * xv2.w
+             + float(p3 & 255u) * xv3.x + float((p3 >> 8u) & 255u) * xv3.y
+             + float((p3 >> 16u) & 255u) * xv3.z + float(p3 >> 24u) * xv3.w;
+    float ax = (xv0.x + xv0.y + xv0.z + xv0.w) + (xv1.x + xv1.y + xv1.z + xv1.w)
+             + (xv2.x + xv2.y + xv2.z + xv2.w) + (xv3.x + xv3.y + xv3.z + xv3.w);
+    return aq - CENTRE * ax;
+#endif
+}
+
+shared float smem[KGROUPS][16 * TILES_PER_BLK];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint TP = 16u * TILES_PER_BLK;
+    uint kg = tid / TP;
+    uint rem = tid % TP;
+    uint local_tn = rem >> 4u;
+    uint r = rem & 15u;
+    uint tn = gl_WorkGroupID.x * TILES_PER_BLK + local_tn;
+    uint tiles_n = pc.N >> 4u;
+    uint tiles_k = pc.K >> 4u;
+    bool valid = (tn < tiles_n);
+
+    uint stride = tiles_n * W_TILE;
+    uint base = (kg * tiles_n + tn) * W_TILE;
+    uint step_s = stride * KGROUPS;
+
+    float acc = 0.0;
+    if (valid) {
+        uint tk = kg;
+#if UNROLL == 2
+        for (; tk + KGROUPS < tiles_k; tk += 2u * KGROUPS) {
+            float a0 = accum_tile(base, r, tk);
+            float a1 = accum_tile(base + step_s, r, tk + KGROUPS);
+            acc += a0 + a1;
+            base += 2u * step_s;
+        }
+#endif
+        for (; tk < tiles_k; tk += KGROUPS) {
+            acc += accum_tile(base, r, tk);
+            base += step_s;
+        }
+    }
+    smem[kg][rem] = acc;
+    barrier();
+    if (kg == 0u && valid) {
+        float s = 0.0;
+        for (uint i = 0u; i < KGROUPS; ++i) s += smem[i][rem];
+        uint row = (tn << 4u) + r;
+        y_out[row] = (s * pc.unit) * load_sr(row);
+    }
+}
