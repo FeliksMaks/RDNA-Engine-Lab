@@ -21,6 +21,14 @@ build fq5_dot4.spv     -DCODE_ID=12 -DKGROUPS=16 -DTILES_PER_BLK=1 -DUSE_DOT4=1 
 build fq6_f32.spv      -DCODE_ID=14 -DKGROUPS=4  -DTILES_PER_BLK=4 -DUSE_DOT4=0 -DUNROLL=1 shaders/fitq2_row_v2.comp
 build fq6_dot4.spv     -DCODE_ID=14 -DKGROUPS=4  -DTILES_PER_BLK=4 -DUSE_DOT4=1 -DUNROLL=1 shaders/fitq2_row_v2.comp
 build fq6_dot4_u2.spv  -DCODE_ID=14 -DKGROUPS=4  -DTILES_PER_BLK=4 -DUSE_DOT4=1 -DUNROLL=2 shaders/fitq2_row_v2.comp
+build fq6_dot4_tpb2.spv -DCODE_ID=14 -DKGROUPS=8 -DTILES_PER_BLK=2 -DUSE_DOT4=1 -DUNROLL=1 shaders/fitq2_row_v2.comp
+build fq6_dot4_tpb2_u2.spv -DCODE_ID=14 -DKGROUPS=8 -DTILES_PER_BLK=2 -DUSE_DOT4=1 -DUNROLL=2 shaders/fitq2_row_v2.comp
+# Additional FITQ 2.0 codes (Ling-3.3-flash coverage: fq0p5..fq2, fq4p5, fq5p5)
+for c in 0 1 2 3 4 5 6 11 13; do
+  build c${c}_dot4.spv     -DCODE_ID=$c -DKGROUPS=16 -DTILES_PER_BLK=1 -DUSE_DOT4=1 -DUNROLL=1 shaders/fitq2_row_v2.comp
+  build i8_w4m2n8_c${c}.spv -DCODE_ID=$c -DWAVES_M=4 -DMT=2 -DNT=8 shaders/fitq2_prefill_wmma_int8.comp
+  build i8_w4m2n4_c${c}.spv -DCODE_ID=$c -DWAVES_M=4 -DMT=2 -DNT=4 shaders/fitq2_prefill_wmma_int8.comp
+done
 # Grouped MoE k=8 (BDA, single dispatch)
 build moe_fq2p5_f32.spv  -DCODE_ID=7 -DKGROUPS=4 -DTILES_PER_BLK=1 -DUSE_DOT4=0 shaders/fitq2_moe_grouped.comp
 build moe_fq2p5_dot4.spv -DCODE_ID=7 -DKGROUPS=4 -DTILES_PER_BLK=1 -DUSE_DOT4=1 shaders/fitq2_moe_grouped.comp

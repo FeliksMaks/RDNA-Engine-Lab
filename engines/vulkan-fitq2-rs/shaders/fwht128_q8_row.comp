@@ -1,0 +1,98 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+
+// Batched Row-wise Fused: sign_in + in-register Wave32 FWHT-128 + per-row Q8 quantize + x_qsum!
+// Connects rmsnorm/act directly into fitq2_prefill_wmma_int8.comp with ZERO CPU roundtrips!
+// Dispatch: (M, 1, 1), local_size_x = 32 * WAVES (default WAVES=4 = 128 threads/token).
+// Supports ANY K multiple of 128 up to 16384 (registers keep K/128 blocks in shared float s_rot[K] or 2-pass!).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer XInBuf    { vec4  x_in[]; };      // [M, K/4]
+layout(std430, binding = 1) readonly  buffer SignsBuf  { uint  sign_bits[]; }; // [K/32] LSB-first
+layout(std430, binding = 2) writeonly buffer XQ8Buf    { int   x_q8[]; };      // [M, K/4] packed int8
+layout(std430, binding = 3) writeonly buffer XScaleBuf { float x_scale[]; };   // [M]
+layout(std430, binding = 4) writeonly buffer XQSumBuf  { int   x_qsum[]; };    // [M]
+layout(std430, binding = 5) buffer           XRotTmp   { vec4  x_rot[]; };     // [M, K/4] scratch
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;
+    uint use_signs;
+} pc;
+
+const float INV_SQRT128 = 0.08838834764831845;
+shared float s_max[4];
+shared int   s_sum[4];
+
+vec4 fwht4(vec4 v) {
+    vec4 a = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    return vec4(a.x + a.z, a.y + a.w, a.x - a.z, a.y - a.w);
+}
+
+void main() {
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.M) return;
+    uint wid = gl_SubgroupID;          // [0, 4)
+    uint lane = gl_SubgroupInvocationID; // [0, 32)
+    uint k4 = pc.K >> 2u;
+    uint n_blks = pc.K >> 7u;          // K / 128
+    uint row_base = m * k4;
+
+    float lmax = 0.0;
+    // Pass 1: sign_in + Wave32 FWHT-128 -> x_rot scratch + row absmax
+    for (uint b = wid; b < n_blks; b += 4u) {
+        uint g4 = b * 32u + lane;
+        vec4 v = x_in[row_base + g4];
+        if (pc.use_signs != 0u) {
+            uint word = sign_bits[g4 >> 3u];
+            uint sh = (g4 & 7u) << 2u;
+            uint mask = (word >> sh) & 0xFu;
+            v.x = ((mask & 1u) != 0u) ? -v.x : v.x;
+            v.y = ((mask & 2u) != 0u) ? -v.y : v.y;
+            v.z = ((mask & 4u) != 0u) ? -v.z : v.z;
+            v.w = ((mask & 8u) != 0u) ? -v.w : v.w;
+        }
+        v = fwht4(v);
+        for (uint stride = 1u; stride <= 16u; stride <<= 1u) {
+            vec4 other = subgroupShuffleXor(v, stride);
+            v = ((lane & stride) != 0u) ? (other - v) : (v + other);
+        }
+        v *= INV_SQRT128;
+        x_rot[row_base + g4] = v;
+        lmax = max(lmax, max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w))));
+    }
+    float sg_max = subgroupMax(lmax);
+    if (subgroupElect()) s_max[wid] = sg_max;
+    barrier();
+    float amax = max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3]));
+    float sc = max(amax, 1e-12) / 127.0;
+    float inv_sc = 1.0 / sc;
+
+    // Pass 2: quantize to packed signed int8 + sum
+    int lsum = 0;
+    uint tid = gl_LocalInvocationID.x;
+    for (uint i = tid; i < k4; i += 128u) {
+        vec4 v = x_rot[row_base + i];
+        int q0 = clamp(int(roundEven(v.x * inv_sc)), -127, 127);
+        int q1 = clamp(int(roundEven(v.y * inv_sc)), -127, 127);
+        int q2 = clamp(int(roundEven(v.z * inv_sc)), -127, 127);
+        int q3 = clamp(int(roundEven(v.w * inv_sc)), -127, 127);
+        uint pk = (uint(q0) & 0xFFu)
+                | ((uint(q1) & 0xFFu) << 8u)
+                | ((uint(q2) & 0xFFu) << 16u)
+                | ((uint(q3) & 0xFFu) << 24u);
+        x_q8[row_base + i] = int(pk);
+        lsum += q0 + q1 + q2 + q3;
+    }
+    int sg_sum = subgroupAdd(lsum);
+    if (subgroupElect()) s_sum[wid] = sg_sum;
+    barrier();
+    if (tid == 0u) {
+        x_scale[m] = sc;
+        x_qsum[m] = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+    }
+}

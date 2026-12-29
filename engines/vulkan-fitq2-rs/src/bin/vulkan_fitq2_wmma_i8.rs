@@ -9,7 +9,12 @@ use std::io::{Read, Seek, SeekFrom};
 struct PrefillPC { m: u32, n: u32, k: u32, s_row_is_f32: u32, unit: f32 }
 
 fn code_meta(c: u32) -> (usize, f64) {
-    match c { 7 => (20, 22.5), 8 => (24, 19.0), 9 => (28, 21.0), 10 => (32, 28.5), 12 => (40, 114.5), 14 => (48, 120.0), _ => panic!("bad cid") }
+    match c {
+        0 => (4, 1.5), 1 => (6, 1.0), 2 => (8, 7.5), 3 => (10, 15.0), 4 => (12, 15.0),
+        5 => (14, 15.0), 6 => (16, 22.5), 7 => (20, 22.5), 8 => (24, 19.0), 9 => (28, 21.0),
+        10 => (32, 28.5), 11 => (36, 28.5), 12 => (40, 114.5), 13 => (44, 97.5), 14 => (48, 120.0),
+        _ => panic!("bad cid {c}"),
+    }
 }
 fn find_st(path: &str, target: &str) -> Vec<u8> {
     let mut f = File::open(path).unwrap();
@@ -34,18 +39,35 @@ fn fp16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 #[inline] fn nib4(u: u32) -> u32 { (u & 0x0F0F_0F0F).wrapping_add((u >> 4) & 0x0F0F_0F0F) }
+fn dec_row4_cpu(tw: &[u32], cid: u32, r: usize) -> [u32; 4] {
+    const K0: [u32; 4] = [0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423];
+    const K1: [u32; 4] = [0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37];
+    let ar = |wp: u32, wc: u32, sh: u32| -> u32 { (((wp as u64) << 32) | (wc as u64)).wrapping_shr(sh) as u32 };
+    match cid {
+        0 => { let w = r >> 2; let p = if w == 0 { 3 } else { w - 1 }; let ph = r & 3; let x = ar(tw[p], tw[w], 24 - ((ph as u32) << 3)); let a = x.wrapping_mul(K0[ph]); [a & 0x0303_0303, (a >> 2) & 0x0303_0303, (a >> 4) & 0x0303_0303, (a >> 6) & 0x0303_0303] }
+        1 => { let end = (12 * (r + 1)) as u32; let w = ((end - 1) >> 5) as usize; let p = if w == 0 { 5 } else { w - 1 }; let x = ar(tw[p], tw[w], (((w as u32) + 1) << 5) - end); let a = x.wrapping_mul(K0[r & 3]); let s = a.wrapping_sub((a >> 1) & 0x5555_5555); [s & 0x0303_0303, (s >> 2) & 0x0303_0303, (s >> 4) & 0x0303_0303, (s >> 6) & 0x0303_0303] }
+        2 => { let t0 = r << 1; let t1 = t0 + 1; let w0 = t0 >> 2; let p0 = if w0 == 0 { 7 } else { w0 - 1 }; let ph0 = t0 & 3; let x0 = ar(tw[p0], tw[w0], 24 - ((ph0 as u32) << 3)); let a0 = x0.wrapping_mul(K0[ph0]); let w1 = t1 >> 2; let p1 = if w1 == 0 { 7 } else { w1 - 1 }; let ph1 = t1 & 3; let x1 = ar(tw[p1], tw[w1], 24 - ((ph1 as u32) << 3)); let a1 = x1.wrapping_mul(K0[ph1]); [a0 & 0x0F0F_0F0F, (a0 >> 4) & 0x0F0F_0F0F, a1 & 0x0F0F_0F0F, (a1 >> 4) & 0x0F0F_0F0F] }
+        3 => { let t0 = r << 1; let t1 = t0 + 1; let e0 = (10 * (t0 + 1)) as u32; let w0 = ((e0 - 1) >> 5) as usize; let p0 = if w0 == 0 { 9 } else { w0 - 1 }; let x0 = ar(tw[p0], tw[w0], (((w0 as u32) + 1) << 5) - e0); let e1 = (10 * (t1 + 1)) as u32; let w1 = ((e1 - 1) >> 5) as usize; let p1 = if w1 == 0 { 9 } else { w1 - 1 }; let x1 = ar(tw[p1], tw[w1], (((w1 as u32) + 1) << 5) - e1); [nib4(x0.wrapping_mul(K0[t0 & 3])), nib4(x0.wrapping_mul(K1[t0 & 3])), nib4(x1.wrapping_mul(K0[t1 & 3])), nib4(x1.wrapping_mul(K1[t1 & 3]))] }
+        4 => { let t0 = r << 1; let t1 = t0 + 1; let e0 = (12 * (t0 + 1)) as u32; let w0 = ((e0 - 1) >> 5) as usize; let p0 = if w0 == 0 { 11 } else { w0 - 1 }; let x0 = ar(tw[p0], tw[w0], (((w0 as u32) + 1) << 5) - e0); let e1 = (12 * (t1 + 1)) as u32; let w1 = ((e1 - 1) >> 5) as usize; let p1 = if w1 == 0 { 11 } else { w1 - 1 }; let x1 = ar(tw[p1], tw[w1], (((w1 as u32) + 1) << 5) - e1); [nib4(x0.wrapping_mul(K0[t0 & 3])), nib4(x0.wrapping_mul(K1[t0 & 3])), nib4(x1.wrapping_mul(K0[t1 & 3])), nib4(x1.wrapping_mul(K1[t1 & 3]))] }
+        _ => [0, 1, 2, 3].map(|g| dec_cpu(tw, cid, r * 4 + g)),
+    }
+}
 fn dec_cpu(tw: &[u32], cid: u32, t: usize) -> u32 {
     const K0: [u32; 4] = [0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423];
     const K1: [u32; 4] = [0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37];
     let ar = |wp: u32, wc: u32, sh: u32| -> u32 { (((wp as u64) << 32) | (wc as u64)).wrapping_shr(sh) as u32 };
     match cid {
+        5 => { let end = (7 * (t + 1)) as u32; let w = ((end - 1) >> 5) as usize; let p = if w == 0 { 13 } else { w - 1 }; let x = ar(tw[p], tw[w], (((w as u32) + 1) << 5) - end); nib4(x.wrapping_mul(K0[t & 3])) }
+        6 => { let w = t >> 2; let p = if w == 0 { 15 } else { w - 1 }; let ph = t & 3; let x = ar(tw[p], tw[w], 24 - ((ph as u32) << 3)); nib4(x.wrapping_mul(K0[ph])).wrapping_add(x.wrapping_mul(K1[ph]) & 0x0F0F_0F0F) }
         7 => { let end = (10 * (t + 1)) as u32; let w = ((end - 1) >> 5) as usize; let p = if w == 0 { 19 } else { w - 1 }; let x = ar(tw[p], tw[w], (((w as u32) + 1) << 5) - end); let ph = t & 3; nib4(x.wrapping_mul(K0[ph])).wrapping_add(x.wrapping_mul(K1[ph]) & 0x0F0F_0F0F) }
         8 => { let w = t >> 2; let p = if w == 0 { 15 } else { w - 1 }; let ph = t & 3; let x = ar(tw[p], tw[w], 24 - ((ph as u32) << 3)); nib4(x.wrapping_mul(K0[ph])).wrapping_add(((tw[16 + (t >> 3)] >> (t & 7)) & 0x0101_0101) << 3) }
         9 => { let end = (6 * (t + 1)) as u32; let w = ((end - 1) >> 5) as usize; let p = if w == 0 { 11 } else { w - 1 }; let x = ar(tw[p], tw[w], (((w as u32) + 1) << 5) - end) & 0x00FF_FFFF; let ph = t & 3; nib4(x.wrapping_mul(K0[ph])).wrapping_add(((tw[12 + (t >> 2)] >> (ph << 1)) & 0x0303_0303) << 2) }
         10 => { let w = t >> 2; let p = if w == 0 { 15 } else { w - 1 }; let ph = t & 3; let x = ar(tw[p], tw[w], 24 - ((ph as u32) << 3)); nib4(x.wrapping_mul(K0[ph])).wrapping_add(x.wrapping_mul(K1[ph]) & 0x0F0F_0F0F).wrapping_add(((tw[16 + (t >> 2)] >> (ph << 1)) & 0x0303_0303) << 2) }
+        11 => { let end = (10 * (t + 1)) as u32; let w = ((end - 1) >> 5) as usize; let p = if w == 0 { 19 } else { w - 1 }; let x = ar(tw[p], tw[w], (((w as u32) + 1) << 5) - end); let ph = t & 3; nib4(x.wrapping_mul(K0[ph])).wrapping_add(x.wrapping_mul(K1[ph]) & 0x0F0F_0F0F).wrapping_add(((tw[20 + (t >> 2)] >> (ph << 1)) & 0x0303_0303) << 2) }
         12 => { let w = t >> 2; let p = if w == 0 { 15 } else { w - 1 }; let ph4 = t & 3; let x = ar(tw[p], tw[w], 24 - ((ph4 as u32) << 3)); let c = nib4(x.wrapping_mul(K0[ph4])).wrapping_add(x.wrapping_mul(K1[ph4]) & 0x0F0F_0F0F); let g = t >> 3; let ph = t & 7; let wf = &tw[16 + 3 * g..]; let f = if ph < 6 { (wf[ph / 2] >> ((ph & 1) * 3)) & 0x0707_0707 } else if ph == 6 { ((wf[0] >> 6) & 0x0303_0303) | ((wf[1] >> 4) & 0x0404_0404) } else { ((wf[1] >> 7) & 0x0101_0101) | ((wf[2] >> 5) & 0x0606_0606) }; (c << 2).wrapping_add(7u32.wrapping_mul(f)) }
+        13 => { let end = (6 * (t + 1)) as u32; let w = ((end - 1) >> 5) as usize; let p = if w == 0 { 11 } else { w - 1 }; let x = ar(tw[p], tw[w], (((w as u32) + 1) << 5) - end) & 0x00FF_FFFF; let ph = t & 3; let c = nib4(x.wrapping_mul(K0[ph])).wrapping_add(x.wrapping_mul(K1[ph]) & 0x0F0F_0F0F); 3u32.wrapping_mul(c).wrapping_add(((tw[12 + (t >> 1)] >> ((t & 1) << 2)) & 0x0F0F_0F0F) << 2) }
         14 => { let w = t >> 2; let p = if w == 0 { 15 } else { w - 1 }; let ph4 = t & 3; let x = ar(tw[p], tw[w], 24 - ((ph4 as u32) << 3)); let c = nib4(x.wrapping_mul(K0[ph4])).wrapping_add(nib4(x.wrapping_mul(K1[ph4]))); 3u32.wrapping_mul(c).wrapping_add(((tw[16 + (t >> 1)] >> ((t & 1) << 2)) & 0x0F0F_0F0F) << 2) }
-        _ => panic!("bad cid"),
+        _ => panic!("bad cid {cid}"),
     }
 }
 fn ref_val(st: &[u32], sr: &[u8], xm: &[i8], xs: f32, n: u32, k: u32, cid: u32, is_f32: bool, unit: f32, row: u32) -> f64 {
@@ -53,7 +75,8 @@ fn ref_val(st: &[u32], sr: &[u8], xm: &[i8], xs: f32, n: u32, k: u32, cid: u32, 
     let tn = (row / 16) as usize; let r = (row & 15) as usize; let mut acc = 0.0f64;
     for tk in 0..tkc {
         let tw = &st[(tk * tnc + tn) * wt..][..wt];
-        for g in 0..4 { let p = dec_cpu(tw, cid, r * 4 + g); let xb = tk * 16 + g * 4;
+        let ps = dec_row4_cpu(tw, cid, r);
+        for g in 0..4 { let p = ps[g]; let xb = tk * 16 + g * 4;
             for i in 0..4 { acc += (((p >> (i * 8)) & 0xFF) as f64 - centre) * (xm[xb + i] as f64); } }
     }
     let sc = if is_f32 { f32::from_le_bytes(sr[row as usize * 4..row as usize * 4 + 4].try_into().unwrap()) as f64 }

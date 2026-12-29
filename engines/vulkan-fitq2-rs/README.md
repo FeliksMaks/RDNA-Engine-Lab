@@ -3,11 +3,12 @@
 Zero ROCm. Zero CUDA. One MIT Rust (`ash 0.38`) + Vulkan 1.3 SPIR-V codebase that runs identically across **AMD RDNA 3/3.5 (Linux Mesa RADV & Windows AMDVLK), NVIDIA, and Intel** GPUs.
 
 ## Implemented Shaders (`shaders/`)
-- **`fitq2_row_v2.comp`** — Full **6/6** `Hy4.1-flash` & `NemoChonk` packed codes (`fq2p5=7`, `fq3=8`, `fq3p5=9`, `fq4=10`, `fq5=12`, `fq6=14`), branchless SIMD `row_owner` decode, **exact signed `dotPacked4x8EXT`** (`GL_EXT_integer_dot_product`; XOR-`0x80808080` shift with adjusted `CENTRE_DOT4` for `fq5`/`fq6`!).
+- **`fitq2_row_v2.comp`** — Full **15/15** `FITQ 2.0` packed codes (`fq0p5=0` through `fq6=14`, covering `Hy4.1-flash`, `NemoChonk-Nano`, and `Ling-3.3-flash`!), branchless SIMD `row_owner` decode, **exact signed `dotPacked4x8EXT`** (`GL_EXT_integer_dot_product`; XOR-`0x80808080` shift with adjusted `CENTRE_DOT4` for `fq5`/`fq5p5`/`fq6`). Includes `fq6_dot4_tpb2.spv` (`TILES_PER_BLK=2, KGROUPS=8`) fixing the 64-WG tail cliff on wide `o_proj [4096,8192]` (`331.7 → 726.6 GB/s`, **`+2.19×`**, `94.5%` ceiling on `RX 7900 XT`; `417.5 → 568.2 GB/s`, **`96.3%`** on `RX 7800 XT`!).
+- **`fitq2_prefill_wmma_int8.comp`** — `VK_KHR_cooperative_matrix` **INT8** `16×16×16` prefill GEMM (`v_wmma_i32_16x16x16_iu8` on RDNA 3/3.5, IMMA/XMX on NVIDIA/Intel) for **all 15/15 codes** (`fq0p5..fq6`). Decodes 4 packed weights with a single **`p ^ 0x80808080u`** shift (zero floats, zero borrows!) and exact `(128.0 - CENTRE) * x_qsum[m]` bias correction in the epilogue (`rel_l2 = 2.8e-8..5.8e-8`!).
+- **`vulkan_fitq2_ffn.rs`** (`fwht128_q8_row.comp` + `relu2.comp`) — Zero-CPU-roundtrip chained `NemoChonk L0` FFN prefill (`fwht128_q8_row → w1 [12288,3072] → relu2 → fwht128_q8_row → w2 [3072,12288]`, real `56.7 MB` `fq6`) with independent per-projection tile selection (`w1` vs `w2`).
 - **`fitq2_moe_grouped.comp`** — Single-dispatch **`grid.z = k`** grouped `k=8` MoE kernel via **Vulkan 1.3 Buffer Device Addresses (`GL_EXT_buffer_reference`)** with zero descriptor rebinding between experts, hoisted loop-invariant shift math, and optional zero-LDS `subgroupShuffleXor` reduction.
 - **`fitq2_prefill_gemm.comp`** — Batched `DOT4` prefill GEMM (`BM=4, 8, 16, 32`) for portable high-bandwidth prompt processing without requiring matrix cores (`5.15×` DRAM peak on `Radeon 8060S`, `3.20 TB/s` eff. weight BW on `RX 7900 XT`).
 - **`fitq2_prefill_wmma_v2.comp`** — `VK_KHR_cooperative_matrix` **FP16** `16×16×16` zero-transpose prefill GEMM (row-major FITQ 2.0 tile loads directly as `ColumnMajor B`), streamed `matB` register blocking, **`31.02 TF/s` / `11.65 TB/s` eff. weight BW (`15.2×` DRAM peak)** on `RX 7900 XT`.
-- **`fitq2_prefill_wmma_int8.comp`** — `VK_KHR_cooperative_matrix` **INT8** `16×16×16` prefill GEMM (`v_wmma_i32_16x16x16_iu8` on RDNA 3/3.5, IMMA/XMX on NVIDIA/Intel). Decodes 4 packed weights with a single **`p ^ 0x80808080u`** shift (zero floats, zero borrows!) and exact `(128.0 - CENTRE) * x_qsum[m]` bias correction in the epilogue (`rel_l2 = 3.8e-8`!).
 - **`fwht128_q8.comp`** — Fused `sign_in` flip + **in-register Wave32 `FWHT-128`** + `Q8` activation quantization + `x_qsum` (`0` bytes LDS, `0` barriers!).
 - **`rmsnorm.comp`** & **`swiglu.comp`** — Universal subgroup-reduced RMSNorm and fused SwiGLU (interleaved or split).
 
@@ -26,6 +27,21 @@ Zero ROCm. Zero CUDA. One MIT Rust (`ash 0.38`) + Vulkan 1.3 SPIR-V codebase tha
 | **`fq4`** `Hy4.1 L0 down_proj` | `[3072,13824]` (`M=256`) | **RX 7800 XT** (`w4m1n8`) | `3,797.03 us` (`5.73`) | `2,051.36 us` (`10.60`) | **`668.77 us` (`32.51 TOP/s`)** | **`8,130.5 GB/s`** (`13.8×`) | `3.886e-8` |
 
 > **Per-GPU tile finding:** `w4m2n8` (`128×128` output tile/WG, `16` accumulators/wave) wins on 84-CU **`RX 7900 XT`** (**`50.94 TOP/s`**); `w4m2n4` (`128×64`, `8` accumulators/wave) wins on 60-CU **`RX 7800 XT`** (**`36.44 TOP/s`**, **`+33%`** over `w4m2n8`!). `MT×NT=32` spills VGPRs (`~19 TOP/s`). Note: `VK_KHR_cooperative_matrix` pipelines require `required_subgroup_size = 32` via Vulkan 1.3 `subgroup_size_control` so `AMDVLK` / `RADV` never silently picks Wave64!
+
+### Chained Zero-CPU-Roundtrip `NemoChonk L0` FFN Prefill (Real `56.7 MB` `fq6`, 5 dispatches in 1 command buffer)
+
+| GPU | `M` | Tile (`w1` / `w2`) | `fw1` | `w1` | `relu2` | `fw2` | `w2` | **TOTAL** | Sustained TOP/s | `l2` Parity |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **RX 7900 XT** | `512` | `128×128` / `128×128` | `32.2` | `856.7` | `48.9` | `66.9` | `1,405.8` | `2,410.4 us` | `32.07 TOP/s` | `1223.15` |
+| **RX 7900 XT** | `512` | **`128×128` / `64×64`** | `32.2` | `881.0` | `48.9` | `67.0` | **`1,132.1`** | **`2,161.2 us`** | **`35.77 TOP/s`** (`+11.5%`, `236.9K` 1L-eq) | `1223.15` |
+| **RX 7900 XT** | `64` | **`32×64` / `32×64`** | `6.9` | `228.2` | `10.8` | `20.2` | `524.0` | **`790.2 us`** | `12.23 TOP/s` (`81.0K` 1L-eq) | `433.14` |
+| **RX 7800 XT** | `512` | `128×128` / `128×128` | `37.8` | `1,516.6` | `49.3` | `68.7` | `1,985.9` | `3,658.3 us` | `21.13 TOP/s` | `1223.15` |
+| **RX 7800 XT** | `512` | **`128×64` / `64×64`** | `36.3` | `1,411.2` | `48.7` | `67.4` | **`1,876.6`** | **`3,440.1 us`** | **`22.47 TOP/s`** (`+6.3%`, `148.8K` 1L-eq) | `1223.15` |
+
+### All `15/15` FITQ 2.0 Codes + Real `Ling-3.3-flash` (`model-00005`/`00006`) Verification (`PASS`)
+- Synthetic `[4096,4096]` parity: **30/30 PASS** on `RX 7900 XT` (`fq0p5..fq6`, `DOT4` + `INT8 WMMA M=512`, `rel_l2 = 3.03e-8..4.50e-8`, `36.74–40.42 TOP/s`) and **20/20 PASS** on `RX 7800 XT` (`23.78–25.78 TOP/s`).
+- Real `Ling-3.3-flash` `fq6` `L46 o_proj [4096,8192]` (`24.02 MB`): `fq6_dot4_tpb2` jumped `331.7 → 726.6 GB/s` (`34.67 us`, **`+2.19×`**, `94.5%` peak) on `RX 7900 XT` and `417.5 → 568.2 GB/s` (`44.34 us`, **`+1.36×`**, `96.3%` peak) on `RX 7800 XT`.
+- Real `Ling-3.3-flash` `model-00006` low-bit tensors (`fq1 [2560,4096]`, `fq1p25 [4096,1280]`, `fq1p5 [4096,1280]`): **12/12 PASS** across both GPUs (`rel_l2 = 2.84e-8..4.95e-8`, `32.28–35.17 TOP/s` on `RX 7900 XT`; `23.46–24.44 TOP/s` on `RX 7800 XT`).
 
 ## Verified Cold-VRAM Benchmarks (`>=340 MB` Ring / `128`-Expert BDA Pool)
 

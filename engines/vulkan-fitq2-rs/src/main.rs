@@ -35,11 +35,20 @@ struct CodeMeta {
 
 fn code_meta(code_id: u32) -> CodeMeta {
     match code_id {
+        0 => CodeMeta { w_tile: 4, centre: 1.5 },
+        1 => CodeMeta { w_tile: 6, centre: 1.0 },
+        2 => CodeMeta { w_tile: 8, centre: 7.5 },
+        3 => CodeMeta { w_tile: 10, centre: 15.0 },
+        4 => CodeMeta { w_tile: 12, centre: 15.0 },
+        5 => CodeMeta { w_tile: 14, centre: 15.0 },
+        6 => CodeMeta { w_tile: 16, centre: 22.5 },
         7 => CodeMeta { w_tile: 20, centre: 22.5 },
         8 => CodeMeta { w_tile: 24, centre: 19.0 },
         9 => CodeMeta { w_tile: 28, centre: 21.0 },
         10 => CodeMeta { w_tile: 32, centre: 28.5 },
+        11 => CodeMeta { w_tile: 36, centre: 28.5 },
         12 => CodeMeta { w_tile: 40, centre: 114.5 },
+        13 => CodeMeta { w_tile: 44, centre: 97.5 },
         14 => CodeMeta { w_tile: 48, centre: 120.0 },
         _ => panic!("Unsupported code_id {code_id}"),
     }
@@ -105,6 +114,59 @@ fn nib4(u: u32) -> u32 {
     (u & 0x0F0F_0F0F).wrapping_add((u >> 4) & 0x0F0F_0F0F)
 }
 
+fn decode_row4_cpu(tw: &[u32], code_id: u32, r: usize) -> [u32; 4] {
+    const K0: [u32; 4] = [0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423];
+    const K1: [u32; 4] = [0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37];
+    let align_r = |wp: u32, wc: u32, sh: u32| -> u32 {
+        (((wp as u64) << 32) | (wc as u64)).wrapping_shr(sh) as u32
+    };
+    match code_id {
+        0 => {
+            let w = r >> 2; let p = if w == 0 { 3 } else { w - 1 }; let ph = r & 3;
+            let x = align_r(tw[p], tw[w], 24 - ((ph as u32) << 3));
+            let a = x.wrapping_mul(K0[ph]);
+            [a & 0x0303_0303, (a >> 2) & 0x0303_0303, (a >> 4) & 0x0303_0303, (a >> 6) & 0x0303_0303]
+        }
+        1 => {
+            let end = (12 * (r + 1)) as u32; let w = ((end - 1) >> 5) as usize;
+            let p = if w == 0 { 5 } else { w - 1 };
+            let x = align_r(tw[p], tw[w], (((w as u32) + 1) << 5) - end);
+            let a = x.wrapping_mul(K0[r & 3]);
+            let s = a.wrapping_sub((a >> 1) & 0x5555_5555);
+            [s & 0x0303_0303, (s >> 2) & 0x0303_0303, (s >> 4) & 0x0303_0303, (s >> 6) & 0x0303_0303]
+        }
+        2 => {
+            let t0 = r << 1; let t1 = t0 + 1;
+            let w0 = t0 >> 2; let p0 = if w0 == 0 { 7 } else { w0 - 1 }; let ph0 = t0 & 3;
+            let a0 = align_r(tw[p0], tw[w0], 24 - ((ph0 as u32) << 3)).wrapping_mul(K0[ph0]);
+            let w1 = t1 >> 2; let p1 = if w1 == 0 { 7 } else { w1 - 1 }; let ph1 = t1 & 3;
+            let a1 = align_r(tw[p1], tw[w1], 24 - ((ph1 as u32) << 3)).wrapping_mul(K0[ph1]);
+            [a0 & 0x0F0F_0F0F, (a0 >> 4) & 0x0F0F_0F0F, a1 & 0x0F0F_0F0F, (a1 >> 4) & 0x0F0F_0F0F]
+        }
+        3 => {
+            let t0 = r << 1; let t1 = t0 + 1;
+            let e0 = (10 * (t0 + 1)) as u32; let w0 = ((e0 - 1) >> 5) as usize;
+            let p0 = if w0 == 0 { 9 } else { w0 - 1 };
+            let x0 = align_r(tw[p0], tw[w0], (((w0 as u32) + 1) << 5) - e0);
+            let e1 = (10 * (t1 + 1)) as u32; let w1 = ((e1 - 1) >> 5) as usize;
+            let p1 = if w1 == 0 { 9 } else { w1 - 1 };
+            let x1 = align_r(tw[p1], tw[w1], (((w1 as u32) + 1) << 5) - e1);
+            [nib4(x0.wrapping_mul(K0[t0 & 3])), nib4(x0.wrapping_mul(K1[t0 & 3])), nib4(x1.wrapping_mul(K0[t1 & 3])), nib4(x1.wrapping_mul(K1[t1 & 3]))]
+        }
+        4 => {
+            let t0 = r << 1; let t1 = t0 + 1;
+            let e0 = (12 * (t0 + 1)) as u32; let w0 = ((e0 - 1) >> 5) as usize;
+            let p0 = if w0 == 0 { 11 } else { w0 - 1 };
+            let x0 = align_r(tw[p0], tw[w0], (((w0 as u32) + 1) << 5) - e0);
+            let e1 = (12 * (t1 + 1)) as u32; let w1 = ((e1 - 1) >> 5) as usize;
+            let p1 = if w1 == 0 { 11 } else { w1 - 1 };
+            let x1 = align_r(tw[p1], tw[w1], (((w1 as u32) + 1) << 5) - e1);
+            [nib4(x0.wrapping_mul(K0[t0 & 3])), nib4(x0.wrapping_mul(K1[t0 & 3])), nib4(x1.wrapping_mul(K0[t1 & 3])), nib4(x1.wrapping_mul(K1[t1 & 3]))]
+        }
+        _ => [0, 1, 2, 3].map(|g| decode_step_cpu(tw, code_id, r * 4 + g)),
+    }
+}
+
 fn decode_step_cpu(tw: &[u32], code_id: u32, t: usize) -> u32 {
     const K0: [u32; 4] = [0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423];
     const K1: [u32; 4] = [0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37];
@@ -112,6 +174,17 @@ fn decode_step_cpu(tw: &[u32], code_id: u32, t: usize) -> u32 {
         (((wp as u64) << 32) | (wc as u64)).wrapping_shr(sh) as u32
     };
     match code_id {
+        5 => {
+            let end = (7 * (t + 1)) as u32; let w = ((end - 1) >> 5) as usize;
+            let prev = if w == 0 { 13 } else { w - 1 };
+            let x = align_r(tw[prev], tw[w], (((w as u32) + 1) << 5) - end);
+            nib4(x.wrapping_mul(K0[t & 3]))
+        }
+        6 => {
+            let w = t >> 2; let prev = if w == 0 { 15 } else { w - 1 }; let ph = t & 3;
+            let x = align_r(tw[prev], tw[w], 24 - ((ph as u32) << 3));
+            nib4(x.wrapping_mul(K0[ph])).wrapping_add(x.wrapping_mul(K1[ph]) & 0x0F0F_0F0F)
+        }
         7 => {
             let end = (10 * (t + 1)) as u32;
             let w = ((end - 1) >> 5) as usize;
@@ -168,6 +241,24 @@ fn decode_step_cpu(tw: &[u32], code_id: u32, t: usize) -> u32 {
             };
             (c << 2).wrapping_add(7u32.wrapping_mul(f))
         }
+        11 => {
+            let end = (10 * (t + 1)) as u32; let w = ((end - 1) >> 5) as usize;
+            let prev = if w == 0 { 19 } else { w - 1 };
+            let x = align_r(tw[prev], tw[w], (((w as u32) + 1) << 5) - end);
+            let ph = t & 3;
+            let c = nib4(x.wrapping_mul(K0[ph])).wrapping_add(x.wrapping_mul(K1[ph]) & 0x0F0F_0F0F);
+            let f = (tw[20 + (t >> 2)] >> (ph << 1)) & 0x0303_0303;
+            c.wrapping_add(f << 2)
+        }
+        13 => {
+            let end = (6 * (t + 1)) as u32; let w = ((end - 1) >> 5) as usize;
+            let prev = if w == 0 { 11 } else { w - 1 };
+            let x = align_r(tw[prev], tw[w], (((w as u32) + 1) << 5) - end) & 0x00FF_FFFF;
+            let ph = t & 3;
+            let c = nib4(x.wrapping_mul(K0[ph])).wrapping_add(x.wrapping_mul(K1[ph]) & 0x0F0F_0F0F);
+            let f = (tw[12 + (t >> 1)] >> ((t & 1) << 2)) & 0x0F0F_0F0F;
+            3u32.wrapping_mul(c).wrapping_add(f << 2)
+        }
         14 => {
             let w = t >> 2;
             let prev = if w == 0 { 15 } else { w - 1 };
@@ -192,8 +283,9 @@ fn cpu_ref_row(
     let mut acc = 0.0f64;
     for tk in 0..tiles_k {
         let tw = &streams[(tk * tiles_n + tn) * meta.w_tile..][..meta.w_tile];
+        let ps = decode_row4_cpu(tw, code_id, r);
         for g in 0..4usize {
-            let p = decode_step_cpu(tw, code_id, r * 4 + g);
+            let p = ps[g];
             let xb = tk * 16 + g * 4;
             for i in 0..4 {
                 let q = ((p >> (i * 8)) & 0xFF) as f64;
