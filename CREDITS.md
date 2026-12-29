@@ -6,7 +6,7 @@ This repository strictly separates **upstream/borrowed work** from **original pa
 
 | Component | Upstream Project | License | How Used Here |
 |---|---|---|---|
-| Base DeepSeek-V4.1-Flash HIP engine | [project-maya](https://github.com/peasantsmith/project-maya) (`maya-ds4 1.2.43`) | See upstream repo | Host runtime, KV/Engram/RAM store, `DSpark-XS2` drafter & BF16 vision loader (~98% of the runtime binary) |
+| Base DeepSeek-V4.1-Flash & Hy4.1-Flash HIP engines | [project-maya](https://github.com/peasantsmith/project-maya) (`maya-ds4 1.2.43`, `maya-hy4 v1.2.45`) | See upstream repo | Host runtime, KV/Engram/RAM store, `DSpark-XS2` / `DFly2` drafters & vision loaders (upstream binaries; only tuning recipes & custom patches documented/included) |
 | Rank-4 SVD expert stand-in table format & asset | [LocalMaxxer](https://github.com/LocalMaxxer/LocalMaxxer) (`v0.3.0`, `standin.rs`, `standins.bin`) | MIT | Format matched bit-for-bit in `ds4_standin.hpp`; pre-trained `standins.bin` asset downloaded separately from upstream |
 | FITQ 2.0 format spec & reference kernels | [WarpGrid](https://github.com/cglab-public/warpgrid) (`v0.12.3`) & `cglab-org/Hy4.1-flash-FITQ2-3.05bpw` | See upstream repo | Reference format layout (`fitq2_format.hpp`, `fitq2_layout.hpp`) and test checkpoint schema |
 | Golden FITQ 2.0 tile vectors & reference core | [TensorFold](https://github.com/ashhart/TensorFold) (`v1.5.0`, `zig/src/core/fitq2_test.zig`) | Apache-2.0 | Pinned golden vectors validating our standalone `fitq2_format.zig` module |
@@ -22,6 +22,7 @@ This repository strictly separates **upstream/borrowed work** from **original pa
 | `engines/deepseek-v41-flash/benchmarks/bench_shared_gate.hip` | Standalone RDNA 3 `Q5_K W4` + `gate_bf16` (`1.93×`) benchmark | Standalone bench |
 | `engines/hy41-flash/fitq2_format.zig` | Standalone Zig `0.17.0` FITQ 2.0 layout parser, F16/F32 scale decoder, FWHT-128 & INT4 Engram tests | 4/4 `zig test` passing |
 | `engines/hy41-flash/fitq2_dequant_rdna3.hip` | Self-contained RDNA 3 (`gfx1100`/`gfx1101`) FITQ 2.0 dequant/GEMV/Engram `.hsaco` kernels | Compiles cleanly w/ `hipcc --genco` |
+| `engines/hy41-flash/src/cpu_fitq2_moe_avx512.hpp` | Original zero-stack Zen 5 AVX-512 VNNI + `VPSHRDV` CPU `FITQ 2.0` MoE executor (`fq2p5`/`fq3`/`fq3p5`, `T>=2` unique-expert batching, drop-in for `WarpGrid` 3-tier `Hy4.1-flash`) | **`4.13×`** vs GTT trellis (`3.180 → 0.770 ms / 16 exp`) |
 | `engines/hy41-flash/src/` | New custom C++20/HIP **multi-GPU + RAM tiered** `Hy4.1-flash-FITQ2` loader, memory planner, dual-VRAM smoke test & HSACO verifier | Day-1 working engine scaffold |
 | `engines/vulkan-fitq2-rs/` | **Original MIT Rust (`ash 0.38`) + Vulkan 1.3 SPIR-V `FITQ 2.0` engine**: all 6 codes, exact signed `dotPacked4x8EXT`, BDA `grid.z=k` grouped `k=8` MoE, zero-LDS Wave32 `fwht128_q8`, `rmsnorm`, `swiglu` | Beats HIP on `RX 7900 XT` `fq6` (`730.8 GB/s`) & `fq3` MoE (`586.4 GB/s`) |
 
