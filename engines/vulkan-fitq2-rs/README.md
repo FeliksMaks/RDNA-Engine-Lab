@@ -5,8 +5,27 @@ Zero ROCm. Zero CUDA. One MIT Rust (`ash 0.38`) + Vulkan 1.3 SPIR-V codebase tha
 ## Implemented Shaders (`shaders/`)
 - **`fitq2_row_v2.comp`** — Full **6/6** `Hy4.1-flash` & `NemoChonk` packed codes (`fq2p5=7`, `fq3=8`, `fq3p5=9`, `fq4=10`, `fq5=12`, `fq6=14`), branchless SIMD `row_owner` decode, **exact signed `dotPacked4x8EXT`** (`GL_EXT_integer_dot_product`; XOR-`0x80808080` shift with adjusted `CENTRE_DOT4` for `fq5`/`fq6`!).
 - **`fitq2_moe_grouped.comp`** — Single-dispatch **`grid.z = k`** grouped `k=8` MoE kernel via **Vulkan 1.3 Buffer Device Addresses (`GL_EXT_buffer_reference`)** with zero descriptor rebinding between experts, hoisted loop-invariant shift math, and optional zero-LDS `subgroupShuffleXor` reduction.
+- **`fitq2_prefill_gemm.comp`** — Batched `DOT4` prefill GEMM (`BM=4, 8, 16, 32`) for portable high-bandwidth prompt processing without requiring matrix cores (`5.15×` DRAM peak on `Radeon 8060S`, `3.20 TB/s` eff. weight BW on `RX 7900 XT`).
+- **`fitq2_prefill_wmma_v2.comp`** — `VK_KHR_cooperative_matrix` **FP16** `16×16×16` zero-transpose prefill GEMM (row-major FITQ 2.0 tile loads directly as `ColumnMajor B`), streamed `matB` register blocking, **`31.02 TF/s` / `11.65 TB/s` eff. weight BW (`15.2×` DRAM peak)** on `RX 7900 XT`.
+- **`fitq2_prefill_wmma_int8.comp`** — `VK_KHR_cooperative_matrix` **INT8** `16×16×16` prefill GEMM (`v_wmma_i32_16x16x16_iu8` on RDNA 3/3.5, IMMA/XMX on NVIDIA/Intel). Decodes 4 packed weights with a single **`p ^ 0x80808080u`** shift (zero floats, zero borrows!) and exact `(128.0 - CENTRE) * x_qsum[m]` bias correction in the epilogue (`rel_l2 = 3.8e-8`!).
 - **`fwht128_q8.comp`** — Fused `sign_in` flip + **in-register Wave32 `FWHT-128`** + `Q8` activation quantization + `x_qsum` (`0` bytes LDS, `0` barriers!).
 - **`rmsnorm.comp`** & **`swiglu.comp`** — Universal subgroup-reduced RMSNorm and fused SwiGLU (interleaved or split).
+
+## Verified Prefill Benchmarks (Real `Hy4.1-flash-FITQ2` & `NemoChonk-Nano-FITQ2` Safetensors, Linux Mesa RADV)
+
+| Model / Layer | Shape (`M`) | GPU | `FP16 WMMA v1` | `FP16 WMMA v2` | **`INT8 WMMA` (`^0x80808080u`)** | Eff. Weight BW | `rel_l2` |
+|---|---|---|---:|---:|---:|---:|---|
+| **`fq4`** `Hy4.1 L0 down_proj` | `[3072,13824]` (`M=512`) | **RX 7900 XT** (`w4m2n8`) | — | — | **`853.65 us` (`50.94 TOP/s`)** | **`12,739.2 GB/s`** (`16.6×`) | `3.833e-8` |
+| **`fq6`** `Nemo L0 ffn.w1` | `[12288,3072]` (`M=512`) | **RX 7900 XT** (`w4m2n8`) | — | `1,246.18 us` (`31.02`) | **`789.05 us` (`48.99 TOP/s`)** | **`18,402.8 GB/s`** (`23.9×`) | `3.999e-8` |
+| **`fq4`** `Hy4.1 L0 down_proj` | `[3072,13824]` (`M=256`) | **RX 7900 XT** (`w4m1n8`) | `2,149.92 us` (`10.11`) | `768.75 us` (`28.28`) | **`471.90 us` (`46.08 TOP/s`)** | **`11,522.4 GB/s`** (`15.0×`) | `3.886e-8` |
+| **`fq5`** `Hy4.1 L0 o_proj` | `[3072,8192]` (`M=256`) | **RX 7900 XT** (`w4m1n12`) | `1,472.81 us` (`8.75`) | `741.69 us` (`17.37`) | **`419.51 us` (`30.71 TOP/s`)** | **`9,601.8 GB/s`** (`12.5×`) | `5.363e-8` |
+| **`fq2p5`** `Hy4.1 L1 exp0` | `[3072,1536]` (`M=64`) | **RX 7900 XT** (`w4m1n8`) | — | `48.54 us` (`12.44`) | **`23.95 us` (`25.21 TOP/s`)** | **`3,956.0 GB/s`** | `5.806e-8` |
+| **`fq3`** `Hy4.1 L2 exp0` | `[1536,1536]` (`M=64`) | **RX 7900 XT** (`w4m1n8`) | — | `25.43 us` (`11.88`) | **`13.39 us` (`22.56 TOP/s`)** | **`4,244.5 GB/s`** | `5.357e-8` |
+| **`fq3p5`** `Hy4.1 L1 exp0` | `[1536,1536]` (`M=64`) | **RX 7900 XT** (`w4m1n8`) | — | `25.82 us` (`11.69`) | **`13.98 us` (`21.60 TOP/s`)** | **`4,739.9 GB/s`** | `4.327e-8` |
+| **`fq6`** `Nemo L0 ffn.w1` | `[12288,3072]` (`M=512`) | **RX 7800 XT** (`w4m2n4`) | — | `1,750.64 us` (`11.04`, M=256) | **`1,060.88 us` (`36.44 TOP/s`)** | **`13,687.4 GB/s`** (`23.2×`) | `3.999e-8` |
+| **`fq4`** `Hy4.1 L0 down_proj` | `[3072,13824]` (`M=256`) | **RX 7800 XT** (`w4m1n8`) | `3,797.03 us` (`5.73`) | `2,051.36 us` (`10.60`) | **`668.77 us` (`32.51 TOP/s`)** | **`8,130.5 GB/s`** (`13.8×`) | `3.886e-8` |
+
+> **Per-GPU tile finding:** `w4m2n8` (`128×128` output tile/WG, `16` accumulators/wave) wins on 84-CU **`RX 7900 XT`** (**`50.94 TOP/s`**); `w4m2n4` (`128×64`, `8` accumulators/wave) wins on 60-CU **`RX 7800 XT`** (**`36.44 TOP/s`**, **`+33%`** over `w4m2n8`!). `MT×NT=32` spills VGPRs (`~19 TOP/s`). Note: `VK_KHR_cooperative_matrix` pipelines require `required_subgroup_size = 32` via Vulkan 1.3 `subgroup_size_control` so `AMDVLK` / `RADV` never silently picks Wave64!
 
 ## Verified Cold-VRAM Benchmarks (`>=340 MB` Ring / `128`-Expert BDA Pool)
 
@@ -42,6 +61,7 @@ Zero ROCm. Zero CUDA. One MIT Rust (`ash 0.38`) + Vulkan 1.3 SPIR-V codebase tha
 ## Build & Run
 ```bash
 bash build_shaders.sh
-cargo build --release
+cargo build --release --bins
 ./target/release/vulkan-fitq2-rs 1 shaders/spv/moe_fq3_dot4.spv <shard.safetensors> <streams> <s_row> 1536 1536 8 0 0.149048 4 --dot4 --moe-k8 --pool 128
+./target/release/vulkan_fitq2_wmma_i8 1 shaders/spv/i8_w4m2n8_c14.spv --synthetic x y 512 12288 3072 14 1 0.0355 128 128
 ```

@@ -1,0 +1,287 @@
+#version 450
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : enable
+
+// High-Throughput Cross-Vendor Vulkan 1.3 Cooperative Matrix (WMMA) FITQ 2.0 Prefill GEMM v2!
+// Key upgrades over v1:
+//   - 2D register blocking per Wave32: MT x NT tiles of 16x16 (reuses both matA AND matB!)
+//   - ALL threads participate in parallel FITQ 2.0 weight decode (no idle waves!)
+//   - Batched TK_STEP K-tiles per barrier (cuts barrier overhead 2x-4x!)
+//   - Configurable (WAVES_M, MT, NT, TK_STEP, SW_PAD) for cross-GPU sweeping.
+//   - Supports ALL 6 codes: fq2p5 (7), fq3 (8), fq3p5 (9), fq4 (10), fq5 (12), fq6 (14).
+
+#ifndef CODE_ID
+#define CODE_ID 10
+#endif
+#ifndef WAVES_M
+#define WAVES_M 4
+#endif
+#ifndef MT
+#define MT 2
+#endif
+#ifndef NT
+#define NT 4
+#endif
+#ifndef TK_STEP
+#define TK_STEP 2
+#endif
+#ifndef SW_PAD
+#define SW_PAD 8
+#endif
+// Number of threads = 32 * WAVES_M (must be >= NT * TK_STEP * 16 or looped cleanly)
+layout(local_size_x = 32 * WAVES_M, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly  buffer StreamsBuf { uint streams[]; };
+layout(std430, binding = 1) readonly  buffer SRowBuf    { uint s_row_u32[]; };
+layout(std430, binding = 2) readonly  buffer XRot16Buf  { float16_t x_rot[]; };
+layout(std430, binding = 3) writeonly buffer YOutBuf    { float y_out[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint N;
+    uint K;
+    uint s_row_is_f32;
+    float unit;
+} pc;
+
+const uint K0_0 = 0xA4B0A0D3u, K0_1 = 0x56A38BFBu, K0_2 = 0x67BC822Du, K0_3 = 0xED744423u;
+const uint K1_0 = 0xCA260199u, K1_1 = 0xE0A3BAE7u, K1_2 = 0x30541CA5u, K1_3 = 0x6764AA37u;
+
+#if CODE_ID == 7
+const uint W_TILE = 20u; const float CENTRE = 22.5;
+#elif CODE_ID == 8
+const uint W_TILE = 24u; const float CENTRE = 19.0;
+#elif CODE_ID == 9
+const uint W_TILE = 28u; const float CENTRE = 21.0;
+#elif CODE_ID == 10
+const uint W_TILE = 32u; const float CENTRE = 28.5;
+#elif CODE_ID == 12
+const uint W_TILE = 40u; const float CENTRE = 114.5;
+#elif CODE_ID == 14
+const uint W_TILE = 48u; const float CENTRE = 120.0;
+#else
+#error "Unsupported CODE_ID"
+#endif
+
+const uint SW_STRIDE = 16u + uint(SW_PAD);
+const uint SW_TILE_SZ = 16u * SW_STRIDE;
+const uint SX_STRIDE = 16u + uint(SW_PAD);
+const uint SX_TILE_SZ = 16u * SX_STRIDE;
+const uint M_WG_ROWS = uint(WAVES_M * MT * 16);
+const uint N_WG_COLS = uint(NT * 16);
+
+uint nib4(uint u) { return (u & 0x0F0F0F0Fu) + ((u >> 4u) & 0x0F0F0F0Fu); }
+
+// Shared memory layout:
+// sW[tk_local][tn_local][row * SW_STRIDE + k]
+// sX[tk_local][wid][mt][m_local * SX_STRIDE + k]
+shared float16_t sW[TK_STEP * NT][SW_TILE_SZ];
+shared float16_t sX[TK_STEP][WAVES_M * MT][SX_TILE_SZ];
+// Reuse sW+sX or dedicated compact epilogue buffer per wave (16*16 floats = 1 KB/wave)
+shared float sOut[WAVES_M][256];
+
+void write_p4(uint wt_idx, uint dst, uint p) {
+    sW[wt_idx][dst + 0u] = float16_t(float(p & 255u) - CENTRE);
+    sW[wt_idx][dst + 1u] = float16_t(float((p >> 8u) & 255u) - CENTRE);
+    sW[wt_idx][dst + 2u] = float16_t(float((p >> 16u) & 255u) - CENTRE);
+    sW[wt_idx][dst + 3u] = float16_t(float(p >> 24u) - CENTRE);
+}
+
+void decode_row_to_sw(uint wt_idx, uint base, uint r) {
+    uint dst = r * SW_STRIDE;
+#if CODE_ID == 7
+    uint a = (40u * r + 9u) >> 5u;
+    uint w0 = streams[base + ((a == 0u) ? 19u : (a - 1u))];
+    uint w1 = streams[base + a];
+    uint w2 = streams[base + ((a == 19u) ? 0u : (a + 1u))];
+    uint s0 = (22u - ((r & 3u) << 3u)) & 31u, l0 = 32u - s0;
+    bool c1 = (s0 >= 10u); uint s1 = c1 ? (s0 - 10u) : (s0 + 22u), l1 = 32u - s1;
+    bool c2 = (s0 >= 20u); uint s2 = c2 ? (s0 - 20u) : (s0 + 12u), l2 = 32u - s2;
+    uint s3 = s0 + 2u, l3 = 32u - s3;
+    uint x0 = (w0 << l0) | (w1 >> s0);
+    uint x1 = ((c1 ? w0 : w1) << l1) | ((c1 ? w1 : w2) >> s1);
+    uint x2 = ((c2 ? w0 : w1) << l2) | ((c2 ? w1 : w2) >> s2);
+    uint x3 = (s0 == 30u) ? w1 : ((w1 << l3) | (w2 >> s3));
+    write_p4(wt_idx, dst + 0u,  nib4(x0 * K0_0) + ((x0 * K1_0) & 0x0F0F0F0Fu));
+    write_p4(wt_idx, dst + 4u,  nib4(x1 * K0_1) + ((x1 * K1_1) & 0x0F0F0F0Fu));
+    write_p4(wt_idx, dst + 8u,  nib4(x2 * K0_2) + ((x2 * K1_2) & 0x0F0F0F0Fu));
+    write_p4(wt_idx, dst + 12u, nib4(x3 * K0_3) + ((x3 * K1_3) & 0x0F0F0F0Fu));
+#elif CODE_ID == 8
+    uint wp = streams[base + ((r == 0u) ? 15u : (r - 1u))], wc = streams[base + r];
+    uint wf = streams[base + 16u + (r >> 1u)] >> ((r & 1u) << 2u);
+    write_p4(wt_idx, dst + 0u,  nib4(((wp << 8u)  | (wc >> 24u)) * K0_0) + (((wf >> 0u) & 0x01010101u) << 3u));
+    write_p4(wt_idx, dst + 4u,  nib4(((wp << 16u) | (wc >> 16u)) * K0_1) + (((wf >> 1u) & 0x01010101u) << 3u));
+    write_p4(wt_idx, dst + 8u,  nib4(((wp << 24u) | (wc >> 8u))  * K0_2) + (((wf >> 2u) & 0x01010101u) << 3u));
+    write_p4(wt_idx, dst + 12u, nib4(wc * K0_3)                          + (((wf >> 3u) & 0x01010101u) << 3u));
+#elif CODE_ID == 9
+    uint a = (24u * r + 5u) >> 5u;
+    uint w0 = streams[base + ((a == 0u) ? 11u : (a - 1u))];
+    uint w1 = streams[base + a];
+    uint w2 = streams[base + ((a == 11u) ? 0u : (a + 1u))];
+    uint wf = streams[base + 12u + r];
+    uint s0 = (26u + ((r & 3u) << 3u)) & 31u, l0 = 32u - s0;
+    bool c1 = (s0 >= 6u);  uint s1 = c1 ? (s0 - 6u)  : (s0 + 26u), l1 = 32u - s1;
+    bool c2 = (s0 >= 12u); uint s2 = c2 ? (s0 - 12u) : (s0 + 20u), l2 = 32u - s2;
+    bool c3 = (s0 >= 18u); uint s3 = c3 ? (s0 - 18u) : (s0 + 14u), l3 = 32u - s3;
+    uint x0 = ((w0 << l0) | (w1 >> s0)) & 0x00FFFFFFu;
+    uint x1 = (((c1 ? w0 : w1) << l1) | ((c1 ? w1 : w2) >> s1)) & 0x00FFFFFFu;
+    uint x2 = (((c2 ? w0 : w1) << l2) | ((c2 ? w1 : w2) >> s2)) & 0x00FFFFFFu;
+    uint x3 = ((s0 == 18u) ? w1 : (((c3 ? w0 : w1) << l3) | ((c3 ? w1 : w2) >> s3))) & 0x00FFFFFFu;
+    write_p4(wt_idx, dst + 0u,  nib4(x0 * K0_0) + (((wf >> 0u) & 0x03030303u) << 2u));
+    write_p4(wt_idx, dst + 4u,  nib4(x1 * K0_1) + (((wf >> 2u) & 0x03030303u) << 2u));
+    write_p4(wt_idx, dst + 8u,  nib4(x2 * K0_2) + (((wf >> 4u) & 0x03030303u) << 2u));
+    write_p4(wt_idx, dst + 12u, nib4(x3 * K0_3) + (((wf >> 6u) & 0x03030303u) << 2u));
+#elif CODE_ID == 10
+    uint wp = streams[base + ((r == 0u) ? 15u : (r - 1u))], wc = streams[base + r], wf = streams[base + 16u + r];
+    uint x0 = (wp << 8u) | (wc >> 24u), x1 = (wp << 16u) | (wc >> 16u), x2 = (wp << 24u) | (wc >> 8u), x3 = wc;
+    write_p4(wt_idx, dst + 0u,  nib4(x0 * K0_0) + ((x0 * K1_0) & 0x0F0F0F0Fu) + (((wf >> 0u) & 0x03030303u) << 2u));
+    write_p4(wt_idx, dst + 4u,  nib4(x1 * K0_1) + ((x1 * K1_1) & 0x0F0F0F0Fu) + (((wf >> 2u) & 0x03030303u) << 2u));
+    write_p4(wt_idx, dst + 8u,  nib4(x2 * K0_2) + ((x2 * K1_2) & 0x0F0F0F0Fu) + (((wf >> 4u) & 0x03030303u) << 2u));
+    write_p4(wt_idx, dst + 12u, nib4(x3 * K0_3) + ((x3 * K1_3) & 0x0F0F0F0Fu) + (((wf >> 6u) & 0x03030303u) << 2u));
+#elif CODE_ID == 12
+    uint wp = streams[base + ((r == 0u) ? 15u : (r - 1u))], wc = streams[base + r];
+    uint x0 = (wp << 8u) | (wc >> 24u), x1 = (wp << 16u) | (wc >> 16u), x2 = (wp << 24u) | (wc >> 8u), x3 = wc;
+    uint fb = base + 16u + 3u * (r >> 1u);
+    uint f0, f1, f2, f3;
+    if ((r & 1u) == 0u) {
+        uint fw0 = streams[fb], fw1 = streams[fb + 1u];
+        f0 = fw0 & 0x07070707u; f1 = (fw0 >> 3u) & 0x07070707u;
+        f2 = fw1 & 0x07070707u; f3 = (fw1 >> 3u) & 0x07070707u;
+    } else {
+        uint fw0 = streams[fb], fw1 = streams[fb + 1u], fw2 = streams[fb + 2u];
+        f0 = fw2 & 0x07070707u; f1 = (fw2 >> 3u) & 0x07070707u;
+        f2 = ((fw0 >> 6u) & 0x03030303u) | ((fw1 >> 4u) & 0x04040404u);
+        f3 = ((fw1 >> 7u) & 0x01010101u) | ((fw2 >> 5u) & 0x06060606u);
+    }
+    write_p4(wt_idx, dst + 0u,  ((nib4(x0 * K0_0) + ((x0 * K1_0) & 0x0F0F0F0Fu)) << 2u) + 7u * f0);
+    write_p4(wt_idx, dst + 4u,  ((nib4(x1 * K0_1) + ((x1 * K1_1) & 0x0F0F0F0Fu)) << 2u) + 7u * f1);
+    write_p4(wt_idx, dst + 8u,  ((nib4(x2 * K0_2) + ((x2 * K1_2) & 0x0F0F0F0Fu)) << 2u) + 7u * f2);
+    write_p4(wt_idx, dst + 12u, ((nib4(x3 * K0_3) + ((x3 * K1_3) & 0x0F0F0F0Fu)) << 2u) + 7u * f3);
+#elif CODE_ID == 14
+    uint wp = streams[base + ((r == 0u) ? 15u : (r - 1u))], wc = streams[base + r];
+    uint wf0 = streams[base + 16u + (r << 1u)], wf1 = streams[base + 16u + (r << 1u) + 1u];
+    uint x0 = (wp << 8u) | (wc >> 24u), x1 = (wp << 16u) | (wc >> 16u), x2 = (wp << 24u) | (wc >> 8u), x3 = wc;
+    write_p4(wt_idx, dst + 0u,  3u * (nib4(x0 * K0_0) + nib4(x0 * K1_0)) + ((wf0 & 0x0F0F0F0Fu) << 2u));
+    write_p4(wt_idx, dst + 4u,  3u * (nib4(x1 * K0_1) + nib4(x1 * K1_1)) + (((wf0 >> 4u) & 0x0F0F0F0Fu) << 2u));
+    write_p4(wt_idx, dst + 8u,  3u * (nib4(x2 * K0_2) + nib4(x2 * K1_2)) + ((wf1 & 0x0F0F0F0Fu) << 2u));
+    write_p4(wt_idx, dst + 12u, 3u * (nib4(x3 * K0_3) + nib4(x3 * K1_3)) + (((wf1 >> 4u) & 0x0F0F0F0Fu) << 2u));
+#endif
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wid = gl_SubgroupID;          // [0, WAVES_M)
+    uint lane = gl_SubgroupInvocationID;
+    uint tn0 = gl_WorkGroupID.x * uint(NT);
+    uint m_wg = gl_WorkGroupID.y * M_WG_ROWS;
+    uint tiles_n = pc.N >> 4u;
+    uint tiles_k = pc.K >> 4u;
+    if (tn0 >= tiles_n) return;
+
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> matC[MT][NT];
+    for (int im = 0; im < MT; ++im) {
+        for (int jn = 0; jn < NT; ++jn) {
+            matC[im][jn] = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        }
+    }
+
+    uint stride_k = tiles_n * W_TILE;
+    uint total_w_rows = uint(TK_STEP * NT * 16);
+    uint n_threads = uint(32 * WAVES_M);
+
+    // Total sX half elements per TK_STEP: TK_STEP * WAVES_M * MT * 256
+    uint total_x_tiles = uint(TK_STEP * WAVES_M * MT);
+
+    for (uint tk0 = 0u; tk0 < tiles_k; tk0 += uint(TK_STEP)) {
+        // 1) Cooperative decode of ALL (TK_STEP * NT) FITQ 2.0 weight tiles across ALL threads!
+        for (uint wr = tid; wr < total_w_rows; wr += n_threads) {
+            uint wt_idx = wr >> 4u;
+            uint r = wr & 15u;
+            uint tkl = wt_idx / uint(NT);
+            uint tnl = wt_idx - tkl * uint(NT);
+            uint tk = tk0 + tkl;
+            uint tn = tn0 + tnl;
+            if (tk < tiles_k && tn < tiles_n) {
+                decode_row_to_sw(wt_idx, (tk * tiles_n + tn) * W_TILE, r);
+            } else {
+                uint dst = r * SW_STRIDE;
+                for (uint c = 0u; c < 16u; ++c) sW[wt_idx][dst + c] = float16_t(0.0);
+            }
+        }
+
+        // 2) Cooperative coalesced load of ALL (TK_STEP * WAVES_M * MT) activation tiles (16x16 half)
+        for (uint xt = wid; xt < total_x_tiles; xt += uint(WAVES_M)) {
+            uint tkl = xt / uint(WAVES_M * MT);
+            uint rem = xt - tkl * uint(WAVES_M * MT);
+            uint m_tile = m_wg + rem * 16u;
+            uint tk = tk0 + tkl;
+            uint gk0 = tk << 4u;
+            if (tk < tiles_k && m_tile < pc.M) {
+                // Coalesced: 2 rows per wave step? 32 threads = 2 rows x 16 cols!
+                for (uint mr = 0u; mr < 16u; mr += 2u) {
+                    uint r_off = mr + (lane >> 4u);
+                    uint kc = lane & 15u;
+                    uint gm = m_tile + r_off;
+                    sX[tkl][rem][r_off * SX_STRIDE + kc] =
+                        (gm < pc.M) ? x_rot[gm * pc.K + gk0 + kc] : float16_t(0.0);
+                }
+            } else {
+                for (uint i = lane; i < 256u; i += 32u) {
+                    sX[tkl][rem][(i >> 4u) * SX_STRIDE + (i & 15u)] = float16_t(0.0);
+                }
+            }
+        }
+
+        barrier();
+
+        // 3) Matrix-core 2D outer-product WMMA loop: stream ONE matB at a time (tiny VGPR footprint!)
+        //    and reuse it across all MT matA tiles — unlocks NT=8, NT=12, NT=16 with ZERO spilling!
+        for (uint tkl = 0u; tkl < uint(TK_STEP); ++tkl) {
+            if (tk0 + tkl >= tiles_k) break;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA[MT];
+            for (int im = 0; im < MT; ++im) {
+                uint xm_idx = wid * uint(MT) + uint(im);
+                coopMatLoad(matA[im], sX[tkl][xm_idx], 0u, SX_STRIDE, gl_CooperativeMatrixLayoutRowMajor);
+            }
+            for (int jn = 0; jn < NT; ++jn) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB;
+                coopMatLoad(matB, sW[tkl * uint(NT) + uint(jn)], 0u, SW_STRIDE, gl_CooperativeMatrixLayoutColumnMajor);
+                for (int im = 0; im < MT; ++im) {
+                    matC[im][jn] = coopMatMulAdd(matA[im], matB, matC[im][jn]);
+                }
+            }
+        }
+
+        barrier();
+    }
+
+    // 4) Epilogue: scale by unit * s_row[n] and write out coalesced!
+    for (int im = 0; im < MT; ++im) {
+        uint m_tile = m_wg + (wid * uint(MT) + uint(im)) * 16u;
+        if (m_tile >= pc.M) break;
+        for (int jn = 0; jn < NT; ++jn) {
+            uint tn = tn0 + uint(jn);
+            if (tn >= tiles_n) break;
+            coopMatStore(matC[im][jn], sOut[wid], 0u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+            memoryBarrierShared();
+            subgroupBarrier();
+            for (uint i = lane; i < 256u; i += 32u) {
+                uint mr = i >> 4u, nc = i & 15u;
+                uint gm = m_tile + mr;
+                if (gm < pc.M) {
+                    uint row = (tn << 4u) + nc;
+                    float scale = (pc.s_row_is_f32 != 0u)
+                        ? uintBitsToFloat(s_row_u32[row])
+                        : (((row & 1u) == 0u) ? unpackHalf2x16(s_row_u32[row >> 1u]).x : unpackHalf2x16(s_row_u32[row >> 1u]).y);
+                    y_out[gm * pc.N + row] = sOut[wid][i] * (pc.unit * scale);
+                }
+            }
+            subgroupBarrier();
+        }
+    }
+}

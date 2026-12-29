@@ -6,6 +6,7 @@ build() {
   local out="$1"; shift
   "$G" -V --target-env vulkan1.3 "$@" -o "shaders/spv/$out"
 }
+# Decode / GEMV (M=1)
 build fq2p5_f32.spv    -DCODE_ID=7  -DKGROUPS=8  -DTILES_PER_BLK=1 -DUSE_DOT4=0 -DUNROLL=1 shaders/fitq2_row_v2.comp
 build fq2p5_dot4.spv   -DCODE_ID=7  -DKGROUPS=8  -DTILES_PER_BLK=1 -DUSE_DOT4=1 -DUNROLL=1 shaders/fitq2_row_v2.comp
 build fq3_f32.spv      -DCODE_ID=8  -DKGROUPS=8  -DTILES_PER_BLK=1 -DUSE_DOT4=0 -DUNROLL=1 shaders/fitq2_row_v2.comp
@@ -20,13 +21,23 @@ build fq5_dot4.spv     -DCODE_ID=12 -DKGROUPS=16 -DTILES_PER_BLK=1 -DUSE_DOT4=1 
 build fq6_f32.spv      -DCODE_ID=14 -DKGROUPS=4  -DTILES_PER_BLK=4 -DUSE_DOT4=0 -DUNROLL=1 shaders/fitq2_row_v2.comp
 build fq6_dot4.spv     -DCODE_ID=14 -DKGROUPS=4  -DTILES_PER_BLK=4 -DUSE_DOT4=1 -DUNROLL=1 shaders/fitq2_row_v2.comp
 build fq6_dot4_u2.spv  -DCODE_ID=14 -DKGROUPS=4  -DTILES_PER_BLK=4 -DUSE_DOT4=1 -DUNROLL=2 shaders/fitq2_row_v2.comp
+# Grouped MoE k=8 (BDA, single dispatch)
 build moe_fq2p5_f32.spv  -DCODE_ID=7 -DKGROUPS=4 -DTILES_PER_BLK=1 -DUSE_DOT4=0 shaders/fitq2_moe_grouped.comp
 build moe_fq2p5_dot4.spv -DCODE_ID=7 -DKGROUPS=4 -DTILES_PER_BLK=1 -DUSE_DOT4=1 shaders/fitq2_moe_grouped.comp
 build moe_fq3_f32.spv    -DCODE_ID=8 -DKGROUPS=4 -DTILES_PER_BLK=4 -DUSE_DOT4=0 shaders/fitq2_moe_grouped.comp
 build moe_fq3_dot4.spv   -DCODE_ID=8 -DKGROUPS=4 -DTILES_PER_BLK=4 -DUSE_DOT4=1 shaders/fitq2_moe_grouped.comp
 build moe_fq3p5_f32.spv  -DCODE_ID=9 -DKGROUPS=4 -DTILES_PER_BLK=1 -DUSE_DOT4=0 shaders/fitq2_moe_grouped.comp
 build moe_fq3p5_dot4.spv -DCODE_ID=9 -DKGROUPS=4 -DTILES_PER_BLK=1 -DUSE_DOT4=1 shaders/fitq2_moe_grouped.comp
+# Helper ops
 build fwht128_q8.spv     shaders/fwht128_q8.comp
 build rmsnorm.spv        shaders/rmsnorm.comp
 build swiglu.spv         shaders/swiglu.comp
-echo "Built 23 SPIR-V shaders cleanly."
+# Prefill GEMM: DOT4 (BM=8,16) + FP16 WMMA v2 (w4m1n12k1p0) + INT8 WMMA (w4m2n8 & w4m2n4)
+for c in 7 8 9 10 12 14; do
+  build pf_c${c}_m8_dot4.spv  -DCODE_ID=$c -DBM=8  -DUSE_DOT4=1 shaders/fitq2_prefill_gemm.comp
+  build pf_c${c}_m16_dot4.spv -DCODE_ID=$c -DBM=16 -DUSE_DOT4=1 shaders/fitq2_prefill_gemm.comp
+  build pf_wmma_c${c}.spv     -DCODE_ID=$c -DWAVES_M=4 -DMT=1 -DNT=12 -DTK_STEP=1 -DSW_PAD=0 shaders/fitq2_prefill_wmma_v2.comp
+  build i8_w4m2n8_c${c}.spv   -DCODE_ID=$c -DWAVES_M=4 -DMT=2 -DNT=8 shaders/fitq2_prefill_wmma_int8.comp
+  build i8_w4m2n4_c${c}.spv   -DCODE_ID=$c -DWAVES_M=4 -DMT=2 -DNT=4 shaders/fitq2_prefill_wmma_int8.comp
+done
+echo "Built 53 SPIR-V shaders cleanly (decode + MoE + helpers + DOT4/FP16-WMMA/INT8-WMMA prefill)."
