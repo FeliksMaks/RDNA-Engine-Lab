@@ -1,0 +1,20 @@
+--- src/qwen4moe/q4_gguf.cpp.orig	2026-12-30 10:43:28.026866565 +0100
++++ src/qwen4moe/q4_gguf.cpp	2026-12-30 10:43:28.037838868 +0100
+@@ -865,14 +865,14 @@
+             if (kno->type != gv::u16) {
+                 throw error(p + ": split.no has type " + gv_name(kno->type) + ", expected u16");
+             }
+-            if (kno->u != i) {
+-                throw error(p + fmt(" says it is part %u, expected part %zu", (unsigned) kno->u + 1, i + 1));
+-            }
+             if (ple_given && pf.is_ple_only()) {
+                 m.notes_.push_back("part " + p + " skipped: it holds only the PLE table, which is given separately");
+                 ++n_skipped;
+                 continue;
+             }
++            if (kno->u != i) {
++                throw error(p + fmt(" says it is part %u, expected part %zu", (unsigned) kno->u + 1, i + 1));
++            }
+             backbone_has_table = backbone_has_table || holds_table(pf);
+             n_backbone_tensors += pf.tensors.size();
+             add(pf, false, n_backbone_files);

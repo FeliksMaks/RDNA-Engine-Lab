@@ -1,0 +1,26 @@
+--- shaders/tile_dot.glsl.orig	2026-12-30 10:21:22.164967805 +0100
++++ shaders/tile_dot.glsl	2026-12-30 10:21:52.821398130 +0100
+@@ -12,13 +12,22 @@
+     uint extra=(header>>(24+2*j))&3, a,b;
+     if(iq3) {
+         uint pair=((j<2 ? lo : hi)>>(16*(j%2)))&65535;
++#ifdef USE_LDS_GRID
++        a=lds_grid[(pair&255)+((extra&1)<<8)];
++        b=lds_grid[(pair>>8)+((extra&2)<<7)];
++#else
+         uint table=p.tables+(format==IQ3_S ? 512 : 1024);
+         a=w[table+(pair&255)+((extra&1)<<8)];
+         b=w[table+(pair>>8)+((extra&2)<<7)];
++#endif
+     } else {
+-        uint table=p.tables+(format==7 ? 3328 : format==8 ? 1280 : 0);
+         uint code=((lo>>(8*j))&255)|(extra<<8);
++#ifdef USE_LDS_GRID
++        a=lds_grid[2*code]; b=lds_grid[2*code+1];
++#else
++        uint table=p.tables+(format==7 ? 3328 : format==8 ? 1280 : 0);
+         a=w[table+2*code]; b=w[table+2*code+1];
++#endif
+     }
+     uint mask=signs>>(8*j);
+     return uvec2(negate_bytes(a,mask),negate_bytes(b,mask>>4));

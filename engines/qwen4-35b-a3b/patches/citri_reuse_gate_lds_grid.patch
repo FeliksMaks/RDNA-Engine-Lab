@@ -1,0 +1,29 @@
+--- shaders/qwen4_ffn_reuse_gate.comp.pre_lds	2026-12-30 10:21:52.809704348 +0100
++++ shaders/qwen4_ffn_reuse_gate.comp	2026-12-30 10:21:52.821471256 +0100
+@@ -10,6 +10,8 @@
+ layout(push_constant) uniform Params {
+     uint quantized,mid,ids,gate,up,gate_stride,up_stride,shared_gate,shared_up,cols,tables,logits;
+ } p;
++#define USE_LDS_GRID
++shared uint lds_grid[2048];
+ #include "tile_dot.glsl"
+ shared float activation[8*32];
+ void project(uint fmt,uint gate,uint up,uint row,uint local_row,uint lane,uint mask) {
+@@ -36,6 +38,17 @@
+     uint mask=w[p.logits+257*owner+slot];
+     if(mask==0) return;
+     uint thread=gl_LocalInvocationIndex, lane=thread%32;
++    uint rf = routed_format >= 32u ? routed_format - 32u : routed_format;
++    uint tbl_off = 0xffffffffu, tbl_len = 0u;
++    if (rf == G_IQ2XXS || rf == IQ2) { tbl_off = 0u; tbl_len = 512u; }
++    else if (rf == G_IQ3S || rf == IQ3_S) { tbl_off = 512u; tbl_len = 512u; }
++    else if (rf == G_IQ3XXS || rf == IQ3_XXS) { tbl_off = 1024u; tbl_len = 512u; }
++    else if (rf == G_IQ2S || rf == 8u) { tbl_off = 1280u; tbl_len = 2048u; }
++    else if (rf == G_IQ2XS || rf == 7u) { tbl_off = 3328u; tbl_len = 1024u; }
++    if (slot != 8u && tbl_len != 0u) {
++        for (uint k = thread; k < tbl_len; k += 512u) lds_grid[k] = w[p.tables + tbl_off + k];
++        barrier();
++    }
+     for(uint j=thread/32;j<32;j+=16) {
+         if(slot==8) project(shared_format-32,p.shared_gate,p.shared_up,32*chunk+j,j,lane,mask);
+         else {

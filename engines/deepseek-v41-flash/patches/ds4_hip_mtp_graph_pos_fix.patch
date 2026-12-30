@@ -1,0 +1,83 @@
+--- src/ds4/ds4_model.cu.pre_mtpgraph	2026-12-30 09:45:02.625745364 +0100
++++ src/ds4/ds4_model.cu	2026-12-30 10:06:44.755314992 +0100
+@@ -1986,7 +1986,7 @@
+     }
+     int mtp_chain_prefix = 0;   // DS4_DSPARK_CHAIN: when > 0, l.mtp rows [0..prefix-1] attend causally (nsel = t + 1)
+     int64_t chain_calls = 0;
+-#if !defined(MAYA_USE_HIP)
++#if 1  // enabled on HIP too (DS4_MTP_GRAPH=1 opt-in, default OFF)
+     // DS4_MTP_GRAPH=1 (opt-in, default OFF): per-sequence static CUDA graph caches for host-free mtp.0..2 on d_dev.
+     MtpGraphCache<cudaGraphExec_t> mtp_graphs;
+     MtpGraphCache<cudaGraphExec_t> mtp_chain_graphs;
+@@ -3561,7 +3561,7 @@
+     }
+ 
+     ~Impl() {
+-#if !defined(MAYA_USE_HIP)
++#if 1
+         if (!devs.empty() && d_dev >= 0 && (size_t) d_dev < devs.size()) cudaSetDevice(devs[(size_t) d_dev].id);
+         mtp_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
+         mtp_chain_graphs.clear([](cudaGraphExec_t exec) { cudaGraphExecDestroy(exec); });
+@@ -24255,7 +24255,7 @@
+         const double td0 = rtime_on ? now_ms() : 0.0;
+         int cur = d_dev;   // the device the block's rows are on
+         bool mtp_graphed = false;
+-#if !defined(MAYA_USE_HIP)
++#if 1
+         static const bool mtp_graph_on = [] {
+             const char* e = ds4_env("DS4_MTP_GRAPH");
+             return e != nullptr && std::atoi(e) != 0;
+@@ -24904,7 +24904,7 @@
+                 CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T2 * D * 2, cudaMemcpyHostToDevice, d.st));
+                 const double tc0 = rtime_on ? now_ms() : 0.0;
+                 bool chain_graphed = false;
+-#if !defined(MAYA_USE_HIP)
++#if 1
+                 MtpGraphGateInput mg2_in{};
+                 mg2_in.enabled = mtp_graph_on;
+                 mg2_in.failed = mtp_chain_graph_failed;
+@@ -35115,7 +35115,7 @@
+         fk.rd = g.rd;
+         fk.pos = (int) p0;
+         fk.freqs = freqs;
+-#if !defined(MAYA_USE_HIP)
++#if 1
+         if (l.mtp && mtp_pos_ptr != nullptr) fk.pos_ptr = mtp_pos_ptr;
+ #endif
+         fk.quant = 1;
+@@ -35193,7 +35193,7 @@
+         fk.rd = g.rd;
+         fk.pos = (int) p0;
+         fk.freqs = freqs;
+-#if !defined(MAYA_USE_HIP)
++#if 1
+         if (l.mtp && mtp_pos_ptr != nullptr) fk.pos_ptr = mtp_pos_ptr;
+ #endif
+         fk.quant = 1;
+@@ -35269,7 +35269,7 @@
+             fo.pos = (int) p0;
+             fo.vpp = NHL;
+             fo.freqs = freqs;
+-#if !defined(MAYA_USE_HIP)
++#if 1
+             if (l.mtp && mtp_pos_ptr != nullptr) fo.pos_ptr = mtp_pos_ptr;
+ #endif
+             fo.inverse = 1;
+@@ -35591,7 +35591,7 @@
+         // (DS4_HC_FUSE: a decoded token's split and norm in one launch on st, so its mixes are not beside it; =2 a
+         // window's rows too)
+         const bool fuse = hc_fuse && !l.mtp && (T == 1 || (hc_fuse_win && T <= kWin));
+-#if !defined(MAYA_USE_HIP)
++#if 1
+         const bool hs = hc_side() && !fuse && !mtp_graph_capturing;   // (the mixes on st2)
+ #else
+         const bool hs = hc_side() && !fuse;   // (the mixes on st2)
+@@ -35717,7 +35717,7 @@
+             fr.pos = (int) p0;
+             fr.vpp = NHL;
+             fr.freqs = freqs;
+-#if !defined(MAYA_USE_HIP)
++#if 1
+             if (l.mtp && mtp_pos_ptr != nullptr) fr.pos_ptr = mtp_pos_ptr;
+ #endif
+             if (wp.nrow == 0) {

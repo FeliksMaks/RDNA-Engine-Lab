@@ -1,0 +1,98 @@
+--- src/qwen4moe/gpu/q4g_backend.cu.pre_g1101	2026-12-30 10:48:21.289806170 +0100
++++ src/qwen4moe/gpu/q4g_backend.cu	2026-12-30 10:48:21.302101022 +0100
+@@ -546,7 +546,7 @@
+             dc.pf_tc    = q4g_pf_tc_supported();
+ #if defined(Q4_GPU_HIP)
+             dc.is_gfx1151 = di.arch.compare(0, 7, "gfx1151") == 0;
+-            dc.is_gfx1100 = di.arch.compare(0, 7, "gfx1100") == 0;
++            dc.is_gfx1100 = (di.arch.compare(0, 7, "gfx1100") == 0 || di.arch.compare(0, 7, "gfx1101") == 0);
+ #endif
+             caps_.push_back(dc);
+         }
+--- src/qwen4moe/gpu/q4g_dec_mm.cu.pre_g1101	2026-12-30 10:48:21.290177942 +0100
++++ src/qwen4moe/gpu/q4g_dec_mm.cu	2026-12-30 10:48:21.302314239 +0100
+@@ -188,7 +188,7 @@
+     q4g_device_prop_t p{};
+     const bool        ok = Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
+                     (std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 ||
+-                     std::strncmp(p.gcnArchName, "gfx1100", 7) == 0);
++                     std::strncmp(p.gcnArchName, "gfx1100", 7) == 0 || std::strncmp(p.gcnArchName, "gfx1101", 7) == 0);
+     cache[dev] = ok ? 2 : 1;
+     return ok;
+ }
+--- src/qwen4moe/gpu/q4k_gdn_wy_tc.h.pre_g1101	2026-12-30 10:48:21.290491795 +0100
++++ src/qwen4moe/gpu/q4k_gdn_wy_tc.h	2026-12-30 10:48:21.302461693 +0100
+@@ -892,7 +892,7 @@
+         const float * rqp    = xq + (size_t) r * cd + i0 + col0;
+         {
+             float kv[16];
+-#if defined(__gfx1151__) || defined(__gfx1100__)
++#if defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1101__)
+             if (r < Cc && col0 + 16 <= ks_lim) {
+                 const float4 * p4 = reinterpret_cast<const float4 *>(rkp);
+                 Q4_UNROLL
+@@ -926,7 +926,7 @@
+         }
+         {
+             float qv[16];
+-#if defined(__gfx1151__) || defined(__gfx1100__)
++#if defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1101__)
+             if (r < Cc && col0 + 16 <= ks_lim) {
+                 const float4 * p4 = reinterpret_cast<const float4 *>(rqp);
+                 Q4_UNROLL
+--- src/qwen4moe/gpu/q4k_fitq_mma_amd.h.pre_g1101	2026-12-30 10:48:21.290802683 +0100
++++ src/qwen4moe/gpu/q4k_fitq_mma_amd.h	2026-12-30 10:48:21.302550157 +0100
+@@ -500,7 +500,7 @@
+ #    endif
+ 
+ #    if defined(Q4_FITQ_AMD_I8_WMMA) && Q4_FITQ_AMD_I8_WMMA == 11
+-#        if (defined(__gfx1151__) || defined(__gfx1100__))
++#        if (defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1101__))
+         Q4_UNROLL
+ #        else
+         Q4_UNROLL_N(1)
+@@ -777,7 +777,7 @@
+ 
+     // Prologue: load x(kb0) and raw weights for (kb0, p=0) in parallel
+     const int32_t kb0 = kb_of(0);
+-#    if (defined(__gfx1151__) || defined(__gfx1100__))
++#    if (defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1101__))
+     auto load_tile_w32 = [&](q4_amd_gptr_u32 w, uint32_t & r0, uint32_t & r1, uint32_t & r2, uint32_t & r3) {
+         if constexpr (CODE == 2) {
+             r0 = w[row];
+@@ -858,7 +858,7 @@
+         const int32_t * const xcur    = cur ? xs_buf1 : xs_buf0;
+ 
+         // Pass p = 0: prefetch raw weights for (kb, p=1) overlapped with decode + WMMAs of p=0
+-#    if (defined(__gfx1151__) || defined(__gfx1100__))
++#    if (defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1101__))
+         uint32_t nr0 = 0u, nr1 = 0u, nr2 = 0u, nr3 = 0u;
+         load_tile_w32(q4_amd_as_global_u32(streams + (uint64_t) (kt_base + 2 + hi) * (uint64_t) tb_u), nr0, nr1, nr2,
+                       nr3);
+@@ -873,7 +873,7 @@
+ #    endif
+         {
+             uint32_t q0, q1, q2, q3;
+-#    if (defined(__gfx1151__) || defined(__gfx1100__))
++#    if (defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1101__))
+             decode_tile_w32(r0, r1, r2, r3, q0, q1, q2, q3);
+ #    else
+             q4k_fitq_amd_decode_row4_raw<CODE>(row, c0, c1, f0, f1, f2, q0, q1, q2, q3);
+@@ -886,7 +886,7 @@
+         q4_fitq_u4 nxt_x    = {0u, 0u, 0u, 0u};
+         if (has_next) {
+             const int32_t kbn = kb_of(ki + 1);
+-#    if (defined(__gfx1151__) || defined(__gfx1100__))
++#    if (defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1101__))
+             load_tile_w32(q4_amd_as_global_u32(streams + (uint64_t) ((kbn << 2) + hi) * (uint64_t) tb_u), r0, r1, r2,
+                           r3);
+ #    else
+@@ -903,7 +903,7 @@
+ #    endif
+         {
+             uint32_t q0, q1, q2, q3;
+-#    if (defined(__gfx1151__) || defined(__gfx1100__))
++#    if (defined(__gfx1151__) || defined(__gfx1100__) || defined(__gfx1101__))
+             decode_tile_w32(nr0, nr1, nr2, nr3, q0, q1, q2, q3);
+ #    else
+             q4k_fitq_amd_decode_row4_raw<CODE>(row, nc0, nc1, nf0, nf1, nf2, q0, q1, q2, q3);

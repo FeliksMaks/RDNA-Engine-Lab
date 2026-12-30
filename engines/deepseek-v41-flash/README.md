@@ -37,5 +37,9 @@ Custom RDNA 3 patches and benchmarks layered on top of upstream [`project-maya`]
 - `benchmarks/bench_q5k_v2.hip` — Standalone `Q5_K` `LPR=8` sub-warp benchmark (`wq_b`: `+45.2%` on `gfx1100`, `+28.5%` on `gfx1101`, `rel=3.24e-07`).
 - `benchmarks/bench_shared_gate.hip` — Standalone `Q5_K W4` (`+9.3%`) + `gate_bf16` (`1.93×`) benchmark.
 
+## `v1.3.0` Patches (`patches/`)
+- **`ds4_q5k_rpt2.patch`** — `mv_q5k_rpt2_lpr32_rdna3_kernel<1..8>` (`2` rows/Wave32, zero LDS, `sudot4`, reusing `Q8_1` activations on `wo_a`, `wo_b`, `sh_w1/s3`). Same-binary A/B (`r025`): `74.94 →` **`82.21 tok/s` (`+9.7%`, `255/255` exact)**; prose `+8.4%`.
+- **`ds4_hip_mtp_graph_pos_fix.patch`** — Unlocks `DS4_MTP_GRAPH=1` on AMD HIP **plus** all 4 `mtp_pos_ptr` overrides (fixing frozen RoPE at round 1). Same-binary A/B (`r025`): `dr` **`7.49 → 6.86 ms/round` (`-8.4%`)**, `200/215 (93.0%, 4.65 t/r)`, exact `255/255` parity; peaks **`89.63 tok/s` code (`MTPG_A 88.39`)**, **`38.26 tok/s` prose**. *(Note: `DS4_Q5K_RPT4=1` VGPR-spilled and stays OFF by default.)*
+
 ## Attribution
 ~98% of the runtime executable is upstream `project-maya` (`maya-ds4 1.2.43`); `standins.bin` is a pre-trained MIT `LocalMaxxer` asset; `dspark-xs2.bin` and `vision.bin` are from `peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF`. See root [CREDITS.md](../../CREDITS.md).

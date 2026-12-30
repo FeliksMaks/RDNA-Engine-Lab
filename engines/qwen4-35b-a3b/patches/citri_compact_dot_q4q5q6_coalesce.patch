@@ -1,0 +1,80 @@
+--- shaders/compact_dot.glsl	2026-12-22 10:08:17.000000000 +0100
++++ shaders/compact_dot.glsl	2026-12-30 10:34:31.538761347 +0100
+@@ -145,22 +145,46 @@
+             s=(extra&15)|((gg_byte(meta,g)>>6)<<4);
+         }
+         block.factors=half_round(unpackHalf2x16(WEIGHT_DATA[meta])*vec2(s,-int(m)));
+-        [[unroll]] for(uint j=0;j<8;j++) {
+-            uint v=(WEIGHT_DATA[b+32*(j/2)+lane]>>(4*(j%2)))&0x0f0f0f0fu;
+-            if(five) v|=((WEIGHT_DATA[b+128+lane]>>j)&0x01010101u)<<4;
+-            block.codes[j]=v;
++        uint qh=five ? WEIGHT_DATA[b+128+lane] : 0u;
++        [[unroll]] for(uint k=0;k<4;k++) {
++            uint packed=WEIGHT_DATA[b+32*k+lane];
++            uint lo=packed&0x0f0f0f0fu;
++            uint hi=(packed>>4)&0x0f0f0f0fu;
++            if(five) {
++                lo|=((qh>>(2*k))&0x01010101u)<<4;
++                hi|=((qh>>(2*k+1))&0x01010101u)<<4;
++            }
++            block.codes[2*k]=lo;
++            block.codes[2*k+1]=hi;
+         }
+         return;
+     }
+     uint b=(idx/8)*(fmt==G_Q3 ? 110 : 84);
+     uint lane=idx%32,tile=base+(idx/32)*210;
+     vec2 factors,mins=vec2(0);
++    if(fmt==G_Q6) {
++        float dq=unpackHalf2x16(gg_half(tile+208,2*(lane/8))).x;
++        uint scw=gg_half(tile+192,2*lane);
++        factors.x=dq*float(bitfieldExtract(int(scw),0,8));
++        factors.y=dq*float(bitfieldExtract(int(scw>>8),0,8));
++        [[unroll]] for(uint h=0;h<2;h++) {
++            uint qh=WEIGHT_DATA[tile+128+32*h+lane];
++            [[unroll]] for(uint k=0;k<2;k++) {
++                uint packed=WEIGHT_DATA[tile+32*(2*h+k)+lane];
++                uint lo0=packed&0x0f0f0f0fu;
++                uint lo1=(packed>>4)&0x0f0f0f0fu;
++                uint hi0=(qh>>(4*k))&0x03030303u;
++                uint hi1=(qh>>(4*k+2))&0x03030303u;
++                block.codes[4*h+2*k]  =(((lo0|(hi0<<4))|0x80808080u)-0x20202020u)^0x80808080u;
++                block.codes[4*h+2*k+1]=(((lo1|(hi1<<4))|0x80808080u)-0x20202020u)^0x80808080u;
++            }
++        }
++        block.factors=half_round(factors);
++        return;
++    }
+     [[unroll]] for(uint h=0;h<2;h++) {
+         uint k=2*g+h;
+-        if(fmt==G_Q6) {
+-            int s=bitfieldExtract(int(gg_byte(tile+192,2*lane+h)),0,8);
+-            factors[h]=unpackHalf2x16(gg_half(tile+208,2*(lane/8))).x*s;
+-        } else if(fmt==G_Q3) {
++        if(fmt==G_Q3) {
+             uint s=((gg_byte(base,b+96+k%8)>>(4*(k/8)))&15)|(((gg_byte(base,b+104+k%4)>>(2*(k/4)))&3)<<4);
+             factors[h]=unpackHalf2x16(gg_half(base,b+108)).x*(int(s)-32);
+         } else {
+@@ -169,17 +193,11 @@
+             mins[h]=-unpackHalf2x16(gg_half(base,b+82)).x*(s>>4);
+         }
+         [[unroll]] for(uint j=0;j<4;j++) {
+-            uint pos=16*h+4*j,v;
+-            if(fmt==G_Q6) {
+-                uint lo=(WEIGHT_DATA[tile+32*(2*h+j/2)+lane]>>(4*(j%2)))&0x0f0f0f0fu;
+-                uint hi=(WEIGHT_DATA[tile+128+32*h+lane]>>(2*j))&0x03030303u;
+-                v=(((lo|(hi<<4))|0x80808080u)-0x20202020u)^0x80808080u;
+-            } else {
+-                v=(gg_word(base,b+(fmt==G_Q3 ? 32 : 16)+32*(g/4)+pos)>>(2*(g%4)))&0x03030303u;
+-                if(fmt==G_Q3) {
+-                    uint neg=((~gg_word(base,b+pos)>>g)&0x01010101u)<<2;
+-                    v=((v|0x80808080u)-neg)^0x80808080u;
+-                }
++            uint pos=16*h+4*j;
++            uint v=(gg_word(base,b+(fmt==G_Q3 ? 32 : 16)+32*(g/4)+pos)>>(2*(g%4)))&0x03030303u;
++            if(fmt==G_Q3) {
++                uint neg=((~gg_word(base,b+pos)>>g)&0x01010101u)<<2;
++                v=((v|0x80808080u)-neg)^0x80808080u;
+             }
+             block.codes[4*h+j]=v;
+         }

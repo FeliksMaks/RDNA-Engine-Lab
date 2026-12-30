@@ -1,0 +1,27 @@
+--- shaders/qwen4_ffn_down.comp.pre_lds	2026-12-30 10:21:52.810291470 +0100
++++ shaders/qwen4_ffn_down.comp	2026-12-30 10:21:52.821664295 +0100
+@@ -9,11 +9,24 @@
+ layout(push_constant) uniform Params {
+     uint mid,ids,routing,shared_logit,down,down_stride,shared_down,cols,tables,residual,inject,dest,emb,inject_stride,first_slot,slot_count;
+ } p;
++#define USE_LDS_GRID
++shared uint lds_grid[2048];
+ #include "tile_dot.glsl"
+ const float LOG2E = 1.4426950408889634;
+ 
+ void main() {
+     uint t=gl_WorkGroupID.y, thread=gl_LocalInvocationIndex;
++    uint rf = routed_format >= 32u ? routed_format - 32u : routed_format;
++    uint tbl_off = 0xffffffffu, tbl_len = 0u;
++    if (rf == G_IQ2XXS || rf == IQ2) { tbl_off = 0u; tbl_len = 512u; }
++    else if (rf == G_IQ3S || rf == IQ3_S) { tbl_off = 512u; tbl_len = 512u; }
++    else if (rf == G_IQ3XXS || rf == IQ3_XXS) { tbl_off = 1024u; tbl_len = 512u; }
++    else if (rf == G_IQ2S || rf == 8u) { tbl_off = 1280u; tbl_len = 2048u; }
++    else if (rf == G_IQ2XS || rf == 7u) { tbl_off = 3328u; tbl_len = 1024u; }
++    if (tbl_len != 0u) {
++        for (uint k = thread; k < tbl_len; k += 128u) lds_grid[k] = w[p.tables + tbl_off + k];
++        barrier();
++    }
+     uint tile=gl_WorkGroupID.x;
+ #ifdef VERIFY_POSITIONS
+     uint job=t*gl_NumWorkGroups.x+tile;
