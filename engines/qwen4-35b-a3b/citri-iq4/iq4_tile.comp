@@ -1,0 +1,59 @@
+#version 460
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_clustered : require
+layout(local_size_x=128) in;
+layout(binding=0,std430) buffer Arena { uint w[]; };
+layout(binding=0,std430) readonly buffer PrivateWords { uint weights[]; };
+layout(constant_id=0) const uint first_format=55;
+layout(constant_id=1) const uint second_format=0;
+layout(push_constant) uniform Params {
+    uint x,qx,outvec,cols,a,b,residual,inv,tables,rows;
+} p;
+// Each LUT entry expands one byte into two signed values, 16 bits apart.
+// Adjacent bytes then interleave without carries. Keep each word in one bank.
+shared uint pairs[256];
+uint level(uint code) {
+    const uvec4 lut=uvec4(0xbfad9881u,0xf6eaddcfu,0x26190d01u,0x71594535u);
+    return (lut[code/4]>>(8*(code%4)))&255u;
+}
+void main() {
+    uint tid=gl_LocalInvocationIndex, lane=tid%32;
+    uint token=gl_WorkGroupID.y*TILE, row=gl_WorkGroupID.x*4+tid/32;
+    uint low=level(tid%16);
+    pairs[tid]=low|(level(tid/16)<<16);
+    pairs[tid+128]=low|(level(tid/16+8)<<16);
+    barrier();
+    float sum[TILE];
+    [[unroll]] for(uint t=0;t<TILE;t++) sum[t]=0;
+    uint blocks=p.cols/32;
+    for(uint i=lane;i<blocks;i+=32) {
+        uint index=row*blocks+i;
+        uint b=p.a+(index/32)*136, meta=b+128+2*((index%32)/8);
+        uint h=weights[meta], s=weights[meta+1], g=index%8;
+        int sc=int(((s>>(4*g))&15u)|(((h>>(16+2*g))&3u)<<4))-32;
+        float factor=unpackHalf2x16(h).x*float(sc);
+        int values[8];
+        [[unroll]] for(uint j=0;j<4;j++) {
+            uint v=weights[b+32*j+index%32];
+            uint a=pairs[v&255u]|(pairs[(v>>8)&255u]<<8);
+            uint c=pairs[(v>>16)&255u]|(pairs[v>>24]<<8);
+            values[j]=int((a&65535u)|(c<<16));
+            values[j+4]=int((a>>16)|(c&0xffff0000u));
+        }
+        [[unroll]] for(uint t=0;t<TILE;t++) {
+            uint q=p.qx+((token+t)*blocks+i)*10;
+            int total=0;
+            [[unroll]] for(uint j=0;j<8;j++) total+=dotPacked4x8EXT(values[j],int(w[q+1+j]));
+            sum[t]+=uintBitsToFloat(w[q])*factor*float(total);
+        }
+    }
+    [[unroll]] for(uint t=0;t<TILE;t++) {
+        float v=subgroupClusteredAdd(sum[t],32);
+        if(lane==0) {
+            if(p.inv!=0) v*=uintBitsToFloat(w[p.inv+token+t]);
+            if(p.residual!=0) v+=uintBitsToFloat(w[p.residual+(token+t)*p.rows+row]);
+            w[p.outvec+(token+t)*p.rows+row]=floatBitsToUint(v);
+        }
+    }
+}

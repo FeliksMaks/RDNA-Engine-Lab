@@ -1,6 +1,9 @@
 # Qwen4-35B-A3B (RDNA 3 / 3.5 Index)
 
-Dedicated slot in `RDNA-Engine-Lab` for Qwen4-35B-A3B kernel notes and future consolidations.
+## v1.4.0
+
+- [Dual-GPU HIP DFlash2](hip-dflash2/) adds a single-slot greedy Maya CLI, GPU draft projections, a packed Wave32 Q8 path, a tiled top-16 selector and a hash-checking benchmark. Compare the results with MTP before switching.
+- [Citri IQ4_XS](citri-iq4/) includes a Vulkan shader, workspace routing patch and verifier tests. The measured gain was 1.57–2.59% in controlled generation on SC117 with replayed widths.
 
 ## Existing Published Companion Repos
 - **Vulkan patches (AMDVLK):** [FeliksMaks/Qwen4-Vulkan-AMD](https://github.com/FeliksMaks/Qwen4-Vulkan-AMD) (on top of `Maggus407/AMD-XTX-Qwen4-Engine`)

@@ -6,6 +6,8 @@ Per-model local LLM inference kernels, prototypes, and benchmark harnesses for *
 
 ## Engines Inside This Repo
 
+**v1.4.0** adds an experimental [dual-GPU HIP DFlash2 adapter and packed Q8 kernels](engines/qwen4-35b-a3b/hip-dflash2/) for Qwen4 and a [Citri Vulkan IQ4_XS projection kernel](engines/qwen4-35b-a3b/citri-iq4/). Both are opt-in. The earlier MTP and Vulkan numbers below use their original configurations.
+
 | Folder | Model | Status | Highlights |
 |---|---|---|---|
 | [`engines/vulkan-fitq2-rs/`](engines/vulkan-fitq2-rs/) | **Universal Cross-Vendor `FITQ 2.0` (Rust + Vulkan 1.3)** | **Verified `15/15` Codes + Chained FFN (`PASS`)** | **ZERO ROCm / ZERO CUDA!** All `15/15` `FITQ 2.0` codes (`fq0p5..fq6`, incl. `Ling-3.3-flash`); `fq6_dot4_tpb2` **`726.6 GB/s` (`94.5%`)** XT / **`568.2 GB/s` (`96.3%`)** 7800 XT; **INT8 WMMA `50.94 TOP/s` / `18.40 TB/s` (`23.9×`)**; chained `NemoChonk L0` FFN **`35.77 TOP/s` (`2,161.2 us`)** XT / **`22.47 TOP/s` (`3,440.1 us`)** 7800 XT! |

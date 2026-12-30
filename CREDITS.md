@@ -4,6 +4,10 @@ This repository strictly separates **upstream/borrowed work** from **original pa
 
 ## Upstream Projects & Assets
 
+The Qwen4 v1.4.0 adapter builds against [Project Maya](https://github.com/peasantsmith/project-maya) (`a47693db`, model, taps, verification and server) and [WarpGrid](https://github.com/cglab-public/warpgrid) (`5a0ad0b`, ROCm DFlash2 engine, attention, selector and graph support). The custom bridge, packed projection and shortlist kernels are in this repository. Supply upstream sources and models separately under their own licenses.
+
+The Vulkan work targets Kazuho Oku’s [Citri](https://github.com/kazuho/citri-qwen4-rx7900xtx) (`c0b2cf2`, MIT) with the [Enigma LABZ](https://github.com/jarojarojaro-jaro/enigma-labz) SC117 setup. The patch adapts Citri's shader selection. The IQ4_XS pair-table shader and replay harness are additions here.
+
 | Component | Upstream Project | License | How Used Here |
 |---|---|---|---|
 | Base DeepSeek-V4.1-Flash & Hy4.1-Flash HIP engines | [project-maya](https://github.com/peasantsmith/project-maya) (`maya-ds4 1.2.43`, `maya-hy4 v1.2.45`) | See upstream repo | Host runtime, KV/Engram/RAM store, `DSpark-XS2` / `DFly2` drafters & vision loaders (upstream binaries; only tuning recipes & custom patches documented/included) |
