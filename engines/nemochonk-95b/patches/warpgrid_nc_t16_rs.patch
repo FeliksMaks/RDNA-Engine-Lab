@@ -1,0 +1,295 @@
+--- a/src/rocm/kernels_fitq.hip
++++ b/src/rocm/kernels_fitq.hip
+@@ -717,6 +717,272 @@
+         if (y_f32 != nullptr) y_f32[out_idx] = val;
+         else y_bf16[out_idx] = __float2bfloat16(val);
+     }
++}
++
++template <typename Decoder, uint32_t kMTok>
++__device__ __forceinline__ void nc_rs_dot_half(
++    const float* __restrict__ x_rot,
++    const uint32_t* __restrict__ base_st,
++    uint32_t ti, uint32_t nt_n, uint32_t tj_start, uint32_t tj_end,
++    uint32_t lane, uint32_t half, uint32_t K, float centre,
++    float* acc) {
++    constexpr uint32_t kW = Decoder::kTileWords;
++    const uint32_t lc = (lane & 3u) << 2u;
++    const uint32_t step = lane + (half << 5u);
++    const typename Decoder::StepState st = Decoder::prepare(step);
++    float sx[kMTok];
++    float a[kMTok];
++#pragma unroll
++    for (uint32_t t = 0; t < kMTok; ++t) { sx[t] = 0.0f; a[t] = 0.0f; }
++    if (tj_start < tj_end) {
++        for (uint32_t tj = tj_start; tj < tj_end; ++tj) {
++            const size_t tidx = static_cast<size_t>(tj) * nt_n + ti;
++            typename Decoder::TileRegs tr;
++            Decoder::load_tile_regs(tr, base_st + tidx * kW, lane);
++            const uint32_t r = Decoder::decode4_u8_regs(tr, st);
++            const uint32_t koff = (tj << 4u) + lc;
++#pragma unroll
++            for (uint32_t t = 0; t < kMTok; ++t) {
++                const float4 xv = *reinterpret_cast<const float4*>(x_rot + static_cast<size_t>(t) * K + koff);
++                sx[t] += (xv.x + xv.y) + (xv.z + xv.w);
++                a[t] = fmaf(static_cast<float>(r & 0xFFu), xv.x, a[t]);
++                a[t] = fmaf(static_cast<float>((r >> 8u) & 0xFFu), xv.y, a[t]);
++                a[t] = fmaf(static_cast<float>((r >> 16u) & 0xFFu), xv.z, a[t]);
++                a[t] = fmaf(static_cast<float>((r >> 24u) & 0xFFu), xv.w, a[t]);
++            }
++        }
++#pragma unroll
++        for (uint32_t t = 0; t < kMTok; ++t) {
++            a[t] = fmaf(-centre, sx[t], a[t]);
++            a[t] += __shfl_xor(a[t], 1, 4);
++            a[t] += __shfl_xor(a[t], 2, 4);
++        }
++    }
++#pragma unroll
++    for (uint32_t t = 0; t < kMTok; ++t) acc[t] = a[t];
++}
++
++template <typename Decoder, uint32_t kMTok>
++__device__ __forceinline__ void nc_rs_dot_full(
++    const float* __restrict__ x_rot,
++    const uint32_t* __restrict__ base_st,
++    uint32_t ti, uint32_t nt_n, uint32_t tj_start, uint32_t tj_end,
++    uint32_t lane, uint32_t K, float centre,
++    float* acc0, float* acc1) {
++    constexpr uint32_t kW = Decoder::kTileWords;
++    const uint32_t lc = (lane & 3u) << 2u;
++    const typename Decoder::StepState st0 = Decoder::prepare(lane);
++    const typename Decoder::StepState st1 = Decoder::prepare(lane + 32u);
++    float sx[kMTok];
++    float a0[kMTok];
++    float a1[kMTok];
++#pragma unroll
++    for (uint32_t t = 0; t < kMTok; ++t) { sx[t] = 0.0f; a0[t] = 0.0f; a1[t] = 0.0f; }
++    if (tj_start < tj_end) {
++        for (uint32_t tj = tj_start; tj < tj_end; ++tj) {
++            const size_t tidx = static_cast<size_t>(tj) * nt_n + ti;
++            typename Decoder::TileRegs tr;
++            Decoder::load_tile_regs(tr, base_st + tidx * kW, lane);
++            const uint32_t r0 = Decoder::decode4_u8_regs(tr, st0);
++            const uint32_t r1 = Decoder::decode4_u8_regs(tr, st1);
++            const uint32_t koff = (tj << 4u) + lc;
++#pragma unroll
++            for (uint32_t t = 0; t < kMTok; ++t) {
++                const float4 xv = *reinterpret_cast<const float4*>(x_rot + static_cast<size_t>(t) * K + koff);
++                sx[t] += (xv.x + xv.y) + (xv.z + xv.w);
++                a0[t] = fmaf(static_cast<float>(r0 & 0xFFu), xv.x, a0[t]);
++                a0[t] = fmaf(static_cast<float>((r0 >> 8u) & 0xFFu), xv.y, a0[t]);
++                a0[t] = fmaf(static_cast<float>((r0 >> 16u) & 0xFFu), xv.z, a0[t]);
++                a0[t] = fmaf(static_cast<float>((r0 >> 24u) & 0xFFu), xv.w, a0[t]);
++                a1[t] = fmaf(static_cast<float>(r1 & 0xFFu), xv.x, a1[t]);
++                a1[t] = fmaf(static_cast<float>((r1 >> 8u) & 0xFFu), xv.y, a1[t]);
++                a1[t] = fmaf(static_cast<float>((r1 >> 16u) & 0xFFu), xv.z, a1[t]);
++                a1[t] = fmaf(static_cast<float>((r1 >> 24u) & 0xFFu), xv.w, a1[t]);
++            }
++        }
++#pragma unroll
++        for (uint32_t t = 0; t < kMTok; ++t) {
++            a0[t] = fmaf(-centre, sx[t], a0[t]);
++            a1[t] = fmaf(-centre, sx[t], a1[t]);
++            a0[t] += __shfl_xor(a0[t], 1, 4);
++            a0[t] += __shfl_xor(a0[t], 2, 4);
++            a1[t] += __shfl_xor(a1[t], 1, 4);
++            a1[t] += __shfl_xor(a1[t], 2, 4);
++        }
++    }
++#pragma unroll
++    for (uint32_t t = 0; t < kMTok; ++t) { acc0[t] = a0[t]; acc1[t] = a1[t]; }
++}
++
++template <typename Decoder, uint32_t kSplitK, uint32_t kMTok, bool kRS>
++__global__ void nc_rs_splitk_kernel(
++    const float* __restrict__ x_rot,
++    const uint32_t* __restrict__ streams,
++    const uint16_t* __restrict__ s_row_f16,
++    const uint32_t* __restrict__ sign_out_bits,
++    __hip_bfloat16* __restrict__ y_bf16,
++    float* __restrict__ y_f32,
++    uint32_t M, uint32_t N, uint32_t K, float unit, float centre, uint32_t direct_out) {
++    __shared__ float s_part[kSplitK][kMTok][16];
++    const uint32_t tid = threadIdx.x;
++    const uint32_t w = tid >> 5u;
++    const uint32_t lane = tid & 31u;
++    const uint32_t ti = blockIdx.x;
++    const uint32_t nt_n = N >> 4u;
++    const uint32_t nt_k = K >> 4u;
++    if (ti >= nt_n) return;
++    uint32_t sw, half;
++    if constexpr (kRS) { sw = w >> 1u; half = w & 1u; } else { sw = w; half = 0u; }
++    const uint32_t chunk = (nt_k + kSplitK - 1u) / kSplitK;
++    const uint32_t tj_start = sw * chunk;
++    const uint32_t tj_end = (tj_start + chunk < nt_k) ? (tj_start + chunk) : nt_k;
++    float acc0[kMTok], acc1[kMTok];
++    if constexpr (kRS) {
++        nc_rs_dot_half<Decoder, kMTok>(x_rot, streams, ti, nt_n, tj_start, tj_end, lane, half, K, centre, acc0);
++    } else {
++        nc_rs_dot_full<Decoder, kMTok>(x_rot, streams, ti, nt_n, tj_start, tj_end, lane, K, centre, acc0, acc1);
++    }
++    if ((lane & 3u) == 0u) {
++        if constexpr (kRS) {
++            const uint32_t row = (lane >> 2u) + (half << 3u);
++#pragma unroll
++            for (uint32_t t = 0; t < kMTok; ++t) s_part[sw][t][row] = acc0[t];
++        } else {
++            const uint32_t lr0 = lane >> 2u;
++#pragma unroll
++            for (uint32_t t = 0; t < kMTok; ++t) {
++                s_part[sw][t][lr0] = acc0[t];
++                s_part[sw][t][lr0 + 8u] = acc1[t];
++            }
++        }
++    }
++    __syncthreads();
++    if (tid < 16u * kMTok) {
++        const uint32_t t = tid >> 4u;
++        const uint32_t row = tid & 15u;
++        float sum = 0.0f;
++#pragma unroll
++        for (uint32_t s = 0u; s < kSplitK; ++s) sum += s_part[s][t][row];
++        const uint32_t row_g = (ti << 4u) + row;
++        __half hs = *reinterpret_cast<const __half*>(&s_row_f16[row_g]);
++        float v = sum * unit * __half2float(hs);
++        if (direct_out != 0u && rocm_quant::read_sign_bit(sign_out_bits, row_g)) v = -v;
++        const size_t off = static_cast<size_t>(t) * N + row_g;
++        if (y_f32 != nullptr) y_f32[off] = v;
++        else y_bf16[off] = __float2bfloat16(v);
++    }
++}
++
++template <typename Decoder, uint32_t kMTok>
++__global__ void nc_rs_rot128_kernel(
++    const float* __restrict__ x_rot,
++    const uint32_t* __restrict__ streams,
++    const uint16_t* __restrict__ s_row_f16,
++    const uint32_t* __restrict__ sign_out_bits,
++    __hip_bfloat16* __restrict__ y_bf16,
++    float* __restrict__ y_f32,
++    uint32_t M, uint32_t N, uint32_t K, float unit, float centre) {
++    __shared__ float s_y[kMTok][128];
++    const uint32_t tid = threadIdx.x;
++    const uint32_t w = tid >> 5u;
++    const uint32_t lane = tid & 31u;
++    const uint32_t blk = blockIdx.x;
++    const uint32_t nt_n = N >> 4u;
++    const uint32_t nt_k = K >> 4u;
++    const uint32_t sw = w >> 1u;
++    const uint32_t half = w & 1u;
++    const uint32_t ti = (blk << 3u) + sw;
++    if (ti < nt_n) {
++        float acc[kMTok];
++        nc_rs_dot_half<Decoder, kMTok>(x_rot, streams, ti, nt_n, 0u, nt_k, lane, half, K, centre, acc);
++        if ((lane & 3u) == 0u) {
++            const uint32_t row = (lane >> 2u) + (half << 3u);
++            const uint32_t row_g = (ti << 4u) + row;
++            __half hs = *reinterpret_cast<const __half*>(&s_row_f16[row_g]);
++            const float hsf = __half2float(hs);
++#pragma unroll
++            for (uint32_t t = 0; t < kMTok; ++t) s_y[t][(sw << 4u) + row] = acc[t] * unit * hsf;
++        }
++    }
++    __syncthreads();
++    if (w < kMTok && w < M) {
++        const uint32_t i0 = lane << 2u;
++        float v0 = s_y[w][i0 + 0u];
++        float v1 = s_y[w][i0 + 1u];
++        float v2 = s_y[w][i0 + 2u];
++        float v3 = s_y[w][i0 + 3u];
++        rocm_quant::fwht_wave32_4x(v0, v1, v2, v3);
++        v0 *= rocm_quant::kInvSqrt128;
++        v1 *= rocm_quant::kInvSqrt128;
++        v2 *= rocm_quant::kInvSqrt128;
++        v3 *= rocm_quant::kInvSqrt128;
++        const uint32_t base = blk << 7u;
++        if (sign_out_bits != nullptr) {
++            if (rocm_quant::read_sign_bit(sign_out_bits, base + i0 + 0u)) v0 = -v0;
++            if (rocm_quant::read_sign_bit(sign_out_bits, base + i0 + 1u)) v1 = -v1;
++            if (rocm_quant::read_sign_bit(sign_out_bits, base + i0 + 2u)) v2 = -v2;
++            if (rocm_quant::read_sign_bit(sign_out_bits, base + i0 + 3u)) v3 = -v3;
++        }
++        const size_t out_off = static_cast<size_t>(w) * N + base + i0;
++        if (y_f32 != nullptr) {
++            *reinterpret_cast<float4*>(y_f32 + out_off) = make_float4(v0, v1, v2, v3);
++        } else {
++            y_bf16[out_off + 0u] = __float2bfloat16(v0);
++            y_bf16[out_off + 1u] = __float2bfloat16(v1);
++            y_bf16[out_off + 2u] = __float2bfloat16(v2);
++            y_bf16[out_off + 3u] = __float2bfloat16(v3);
++        }
++    }
++}
++
++inline bool nc_t16_rs_enabled() {
++    static const bool on = [] {
++        const char* v = std::getenv("WARPGRID_NC_T16_RS");
++        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
++    }();
++    return on;
++}
++
++template <typename Decoder>
++inline bool nc_t16_try_rs(
++    const float* x_rot, const uint32_t* streams, const uint16_t* s_row_f16,
++    const uint32_t* sign_out_bits, float* y_tilde_scratch,
++    __hip_bfloat16* y_bf16, float* y_f32,
++    uint32_t M, uint32_t N, uint32_t K, float unit, float centre,
++    uint32_t rot_out, hipStream_t stream) {
++    if (!nc_t16_rs_enabled()) return false;
++    if (M != 2u || rot_out != 128u) return false;
++    if (N == 0u || K == 0u || (N & 15u) != 0u || (K & 15u) != 0u) return false;
++    const uint32_t nt_n = N >> 4u;
++    const uint32_t nt_k = K >> 4u;
++    const uint32_t blocks128 = (N >> 7u) * M;
++    const bool fused_base = ((N & 127u) == 0u) && M < 4u && blocks128 >= 128u;
++    const bool split8 = !fused_base && nt_n <= 128u && nt_k >= 32u;
++    const bool split4 = !fused_base && !split8 && nt_n <= 256u && nt_k >= 128u;
++    const bool split2 = !fused_base && !split8 && !split4 && nt_n <= 512u && nt_k >= 128u;
++    const bool gemv = !fused_base && !split8 && !split4 && !split2;
++    if (fused_base || gemv) {
++        if ((N & 127u) != 0u) return false;
++        hipLaunchKernelGGL((nc_rs_rot128_kernel<Decoder, 2u>), dim3(N >> 7u, 1u, 1u), dim3(512u), 0, stream,
++            x_rot, streams, s_row_f16, sign_out_bits, y_bf16, y_f32, M, N, K, unit, centre);
++        return true;
++    }
++    if (split2) return false;
++    if (split8) {
++        if (nt_n < 64u || y_tilde_scratch == nullptr) return false;
++        hipLaunchKernelGGL((nc_rs_splitk_kernel<Decoder, 8u, 2u, false>), dim3(nt_n, 1u, 1u), dim3(256u), 0, stream,
++            x_rot, streams, s_row_f16, nullptr, nullptr, y_tilde_scratch, M, N, K, unit, centre, 0u);
++        rocm_quant::launch_fwht_rot_f32_to_out(y_tilde_scratch, sign_out_bits, y_bf16, y_f32, M, N, 128u, stream);
++        return true;
++    }
++    if (split4) {
++        if (y_tilde_scratch == nullptr) return false;
++        hipLaunchKernelGGL((nc_rs_splitk_kernel<Decoder, 4u, 2u, true>), dim3(nt_n, 1u, 1u), dim3(256u), 0, stream,
++            x_rot, streams, s_row_f16, nullptr, nullptr, y_tilde_scratch, M, N, K, unit, centre, 0u);
++        rocm_quant::launch_fwht_rot_f32_to_out(y_tilde_scratch, sign_out_bits, y_bf16, y_f32, M, N, 128u, stream);
++        return true;
++    }
++    return false;
+ }
+ 
+ inline bool nc_fq6_row_owner_enabled() {
+@@ -801,16 +1067,19 @@
+                 M, N, K, unit, centre, rot_out, stream);
+             break;
+         case 10345u:
++            if (nc_t16_try_rs<rocm_quant::Fitq2Fq4p5Decoder>(x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32, M, N, K, unit, centre, rot_out, stream)) break;
+             rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq4p5Decoder, true>(
+                 x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                 M, N, K, unit, centre, rot_out, stream);
+             break;
+         case 1035u:
++            if (nc_t16_try_rs<rocm_quant::Fitq2Fq5Decoder>(x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32, M, N, K, unit, centre, rot_out, stream)) break;
+             rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq5Decoder, true>(
+                 x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                 M, N, K, unit, centre, rot_out, stream);
+             break;
+         case 10355u:
++            if (nc_t16_try_rs<rocm_quant::Fitq2Fq5p5Decoder>(x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32, M, N, K, unit, centre, rot_out, stream)) break;
+             rocm_quant::launch_quant_linear_tile16<rocm_quant::Fitq2Fq5p5Decoder, true>(
+                 x_rot, streams, s_row_f16, sign_out_bits, y_tilde_scratch, y_bf16, y_f32,
+                 M, N, K, unit, centre, rot_out, stream);
