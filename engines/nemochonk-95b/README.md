@@ -1,5 +1,7 @@
 # NemoChonk-Nano-95B-A7B (RDNA 3 / 3.5 Index)
 
+The [dual-GPU GGUF patch](pyroclast-dual/) runs expert layers on a second Radeon. It includes a separate noncommercial license and measurements on the RX 7900 XT and RX 7800 XT.
+
 Dedicated slot in `RDNA-Engine-Lab` for NemoChonk-Nano-95B-A7B RDNA 3 / 3.5 kernel notes and future consolidations.
 
 ## Key Verified Patterns

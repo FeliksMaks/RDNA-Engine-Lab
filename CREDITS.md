@@ -1,5 +1,7 @@
 # Credits & Provenance
 
+The [NemoChonk dual HIP patch](engines/nemochonk-95b/pyroclast-dual/) modifies [AlienTekOrigin/Pyroclast](https://github.com/AlienTekOrigin/Pyroclast) at eea9a48. The [upstream noncommercial license](engines/nemochonk-95b/pyroclast-dual/LICENSE) applies to that patch, outside the repository's MIT grant.
+
 This repository strictly separates **upstream/borrowed work** from **original patches and custom engines** authored in this lab.
 
 ## Upstream Projects & Assets

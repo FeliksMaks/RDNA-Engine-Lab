@@ -1,0 +1,233 @@
+diff --git i/kernels/nemochonk.cpp w/kernels/nemochonk.cpp
+index d1239fd..420fd24 100644
+--- i/kernels/nemochonk.cpp
++++ w/kernels/nemochonk.cpp
+@@ -1627,3 +1627,4 @@ KERNEL WG(256) void v_put(VPutArgs a) {
+         st[0] = st[H] = st[2 * H] = v;
+     }
+ }
++#include "second.h"
+diff --git i/kernels/second.h w/kernels/second.h
+new file mode 100644
+index 0000000..08ddb59
+--- /dev/null
++++ w/kernels/second.h
+@@ -0,0 +1,29 @@
++// Independent queue on a second Radeon. One job per missing expert/token.
++// Inputs and results follow the CPU service's original dispatch order.
++#if defined(ANY) || defined(IQ)
++struct AuxArgs { const u8* arena; const u32* pairs; const f32* x; f32* mid; f32* out; int kind; };
++KERNEL WG(128) void aux_up(AuxArgs a) {
++    const int e = gid() / 16;
++    const u8* w = a.arena + (u64)a.pairs[2*e] * 4096;
++    const f32* x = a.x + a.pairs[2*e+1]*L;
++    x_rows(w, a.kind & 63, x, (gid()%16)*4 + (tid()>>5),
++           [&](int r, f32 v) { a.mid[e*I+r] = v; });
++}
++KERNEL WG(128) void aux_down(AuxArgs a) {
++#ifdef IQ
++    const int ng = x_mx(a.kind>>6) ? 6 : X_SECOND;
++#else
++    const int ng = 6;
++#endif
++    const int e = gid()/ng;
++    const u8* w = a.arena + (u64)a.pairs[2*e]*4096 + x_size(a.kind & 63);
++    const f32* x = a.mid + e*I;
++    f32* y = a.out + e*L;
++#ifdef IQ
++    if (ng == 6) columns(w,x,gid()%6,y);
++    else x_whole(w,a.kind>>6,x,gid()%ng,[&](int r, f32 v) { y[r]=v; });
++#else
++    x_columns(w,a.kind>>6,x,gid()%6,y);
++#endif
++}
++#endif
+diff --git i/src/aux.rs w/src/aux.rs
+new file mode 100644
+index 0000000..a0329c2
+--- /dev/null
++++ w/src/aux.rs
+@@ -0,0 +1,89 @@
++//! Second-device decode for complete NemoChonk expert layers. The service thread owns the queue.
++use crate::hip::{self,Stream,Ptr,Kernel,Module};
++use crate::nemochonk::model::{Model,MOE,EXPERTS};
++const L:usize=768;
++const I:usize=4096;
++const MAX:usize=80;
++#[repr(C)] #[derive(Clone,Copy)]
++struct Args { arena:Ptr,pairs:Ptr,x:Ptr,mid:Ptr,out:Ptr,kind:i32 }
++pub struct Aux {
++    s:Stream, up:Kernel, down:Kernel, a:Args, host:usize, result:usize,
++    slots:Vec<u32>, kinds:Vec<i32>, calls:u64, jobs:u64, threshold:usize
++}
++impl Aux {
++    pub fn new(model:&dyn std::any::Any)->Result<Option<Self>,String>{
++        let Some(m)=model.downcast_ref::<Model>() else{return Ok(None)};
++        let n=std::env::var("NC_SECOND_LAYERS").unwrap_or("0".into()).parse::<usize>().map_err(|_|"invalid NC_SECOND_LAYERS")?;
++        if n==0 {return Ok(None)}
++        if m.store.on_ssd || n>MOE {return Err("GPU1 requires a GGUF with experts resident in RAM".into())}
++        let g=hip::secondary()?;
++        let result=Self::load(m,n,&g);
++        hip::bind_thread();
++        result.map(Some)
++    }
++    fn load(m:&Model,n:usize,g:&hip::Gpu)->Result<Self,String>{
++        let first=std::env::var("NC_SECOND_FIRST").unwrap_or("0".into()).parse::<usize>().map_err(|_|"invalid first layer")?;
++        if first>MOE-n{return Err("secondary layer range exceeds model".into())}
++        let mut bytes=0;
++        let mut slots=vec![u32::MAX;MOE*EXPERTS];
++        let mut kinds=vec![-1;MOE];
++        for mi in first..first+n{
++            // The native reader uses 0 to denote two MXFP4 matrices. The GPU1
++            // general kernel expects the explicit pair of six-bit GGUF type IDs.
++            let mx = crate::gguf::MXFP4 as i32;
++            kinds[mi]=if m.any {m.kind(mi) as i32} else {mx | (mx<<6)};
++            for e in mi*EXPERTS..(mi+1)*EXPERTS{
++                if !m.store.has(e){return Err(format!("expert {e} is missing from RAM"))}
++                slots[e]=(bytes/4096) as u32;
++                bytes+=m.size(e).next_multiple_of(4096);
++            }
++        }
++        let free=hip::mem_info().0;
++        if bytes+(768<<20)>free {return Err(format!("GPU1 needs {bytes} bytes plus 768 MiB headroom, {free} free"))}
++        let module=Module::load(if m.iq {g.nemochonkm()} else {g.nemochonka()})?;
++        let s=Stream::new();
++        let arena=hip::try_malloc(bytes)?;
++        for (e,&page) in slots.iter().enumerate(){
++            if page!=u32::MAX {s.copy_h2d(arena+page as u64*4096,m.expert(e),m.size(e));}
++        }
++        s.sync();
++        let input=8*MAX+8*L*4;
++        let host=hip::try_host_alloc(input,true)?;
++        let result=hip::try_host_alloc(MAX*L*4,true)?;
++        let pairs=hip::try_malloc(input)?;
++        let a=Args{arena,pairs,x:pairs+(8*MAX) as u64,mid:hip::try_malloc(MAX*I*4)?,out:hip::try_malloc(MAX*L*4)?,kind:0};
++        eprintln!("GPU1 {} expert layers {}..{} ({:.2} GiB) kinds {:?}",g.name,first,first+n,bytes as f64/1073741824.,&kinds[first..first+n]);
++        Ok(Self{s,up:module.get("aux_up"),down:module.get("aux_down"),a,host:host as usize,result:result as usize,slots,kinds,calls:0,jobs:0,
++           threshold:std::env::var("NC_SECOND_MIN").ok().and_then(|v|v.parse().ok()).unwrap_or(1)})
++    }
++    pub fn reserve(&self,prior:&mut [f32]){
++        if std::env::var("NC_SECOND_EXCLUSIVE").as_deref()==Ok("1"){
++            for (p,&page) in prior.iter_mut().zip(&self.slots){if page!=u32::MAX{*p=-100.;}}
++        }
++    }
++    pub fn run<const D:usize>(&mut self,mi:usize,cold:&[(usize,f32,usize)],lat:&[[f32;D]],batch:usize,out:&mut [f32])->bool{
++        if self.kinds[mi]<0 || cold.len()<self.threshold{return false}
++        let n=cold.len();
++        assert!(D==L && n<=MAX && batch<=8 && out.len()>=n*L);
++        let host=self.host as *mut u32;
++        unsafe{
++            for (i,&(e,_,t)) in cold.iter().enumerate(){
++                assert!(e/EXPERTS==mi && t<batch);
++                host.add(2*i).write(self.slots[e]);
++                host.add(2*i+1).write(t as u32);
++            }
++            std::ptr::copy_nonoverlapping(lat.as_ptr() as *const u32,host.add(2*MAX),batch*L);
++        }
++        let a=Args{kind:self.kinds[mi],..self.a};
++        self.s.copy_h2d(a.pairs,host.cast(),8*MAX+batch*L*4);
++        self.s.launch(self.up,(n as u32*16,1),128,&a);
++        let groups=if crate::nemochonk::iq::whole(a.kind as usize){48}else{6};
++        self.s.launch(self.down,(n as u32*groups,1),128,&a);
++        self.s.copy_d2h(self.result as *mut u8,a.out,n*L*4);
++        self.s.sync();
++        unsafe{std::ptr::copy_nonoverlapping(self.result as *const f32,out.as_mut_ptr(),n*L);}
++        self.calls+=1;self.jobs+=n as u64;
++        if self.calls.is_power_of_two(){eprintln!("GPU1 completed {} layer batches / {} expert rows",self.calls,self.jobs);}
++        true
++    }
++}
+diff --git i/src/engine.rs w/src/engine.rs
+index 0cef865..2345091 100644
+--- i/src/engine.rs
++++ w/src/engine.rs
+@@ -627,6 +627,8 @@ impl Engine {
+             if ms > 6.0 { return Err(format!("not enough RAM for all experts, and the drive with the model file is too slow to fetch them when they are needed: {ms:.1} ms each")); }
+             eprintln!("  {ms:.2} ms to fetch one of them");
+         }
++        let aux=crate::aux::Aux::new(e.m.as_ref())?;
++        if let Some(ref a)=aux {a.reserve(&mut e.svc.cache.lock().unwrap().0.prior);}
+         e.fill();
+         e.fill_ram()?;
+         // measured: with 46% of the experts in VRAM and all of them in RAM (8-bit, 24 GB, 16 cores) it gains nothing, with 56% and short RAM a little
+@@ -642,7 +644,7 @@ impl Engine {
+         e.share = if e.opt.belt != Some(1) && !e.m.store.on_ssd { e.sharing() } else { None };
+         if e.share.is_some() { let svc = e.svc.clone(); let g = svc.cache.lock().unwrap(); e.push_table(&g.0); }
+         if FORESEEN > 0 { e.main.zero(e.table + (ALL * 4) as Ptr, FORESEEN); e.main.sync(); }
+-        e.start_service();
++        e.start_service(aux);
+         Ok(e)
+     }
+ 
+@@ -1539,11 +1541,13 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) -
+         println!("  total {:.0} us", l.gap.iter().sum::<f64>() * 1e6 / n);
+     }
+ 
+-    fn start_service(&self) {
++    fn start_service(&self,mut aux:Option<crate::aux::Aux>) {
+         let (svc, pool, m) = (self.svc.clone(), self.pool.clone(), self.m.clone());
+         let (mails, replies, flags) = (self.mails as usize, self.replies as usize, self.reply_flags as usize);
+         std::thread::Builder::new().name("cold experts".into()).spawn(move || {
+             cpu::pin(0);
++            let mut check_left=std::env::var("NC_SECOND_CHECK").ok().and_then(|v|v.parse::<usize>().ok()).unwrap_or(0);
++            if aux.is_some(){hip::secondary().expect("secondary worker");}
+             let mut step = 0u64; // layers answered, as a sequence counter
+             let mut inter = vec![0f32; VT * KX * XM];
+             let mut part = vec![0f32; VT * KX * XO];
+@@ -1583,6 +1587,9 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) -
+                 }
+                 if nc > 0 {
+                     let t0 = Instant::now();
++                    let served=aux.as_mut().is_some_and(|a|a.run(mi,&cold[..nc],&lat,batch,&mut part));
++                    let reference=if served && check_left>0 { Some(part[..nc*XO].to_vec()) } else {None};
++                    if !served || reference.is_some() {
+                     let (ip, pp) = (inter.as_mut_ptr() as usize, part.as_mut_ptr() as usize);
+                     let (per, pieces) = (maths::PARTS, maths::PIECES);
+                     // Tokens that share an expert share one read of it from RAM: `of[u]` lists the entries of expert u.
+@@ -1657,6 +1664,20 @@ if ahead > 0 || self.step_by_step() { self.pace[0].1 += 0.03 * (now.min(SLOW) -
+                         maths::second(m.weights(o.0), &x[..o.2], q, &y[..o.2]);
+                     });
+                     }
++                    }
++                    if let Some(gpu)=reference {
++                        let mut delta=0f32;
++                        let mut peak=0f32;
++                        for (&x,&y) in gpu.iter().zip(&part) {
++                            assert!(x.is_finite() && y.is_finite());
++                            delta=delta.max((x-y).abs());
++                            peak=peak.max(y.abs());
++                        }
++                        eprintln!("GPU1 check layer={mi} n={nc} abs={delta:e} peak={peak:e}");
++                        assert!(delta<0.0001+peak*0.0001);
++                        part[..gpu.len()].copy_from_slice(&gpu);
++                        check_left-=1;
++                    }
+                     for t in 0..batch {
+                         let mut sum = [0f32; XO];
+                         for e in 0..nc { if cold[e].2 == t { unsafe { cpu::axpy(cold[e].1, part.as_ptr().add(e * XO), sum.as_mut_ptr(), XO) }; } }
+diff --git i/src/hip.rs w/src/hip.rs
+index a1e3b86..2d8e566 100644
+--- i/src/hip.rs
++++ w/src/hip.rs
+@@ -430,3 +430,9 @@ mod tests {
+         assert!(pick(None, vec![]).unwrap_err().contains("no AMD card"));
+     }
+ }
++
++pub fn secondary()->Result<Gpu,String>{
++    let g=Gpu::all().into_iter().find(|g|g.index==1 && g.index!=gpu().index && g.chip=="gfx1101" && g.codes().is_some()).ok_or("expected RX 7800 XT at HIP index 1")?;
++    try_ck(unsafe{(api().hipSetDevice)(g.index)},"bind secondary GPU")?;
++    Ok(g)
++}
+diff --git i/src/main.rs w/src/main.rs
+index d875989..2cbb4e6 100644
+--- i/src/main.rs
++++ w/src/main.rs
+@@ -12,6 +12,7 @@ mod muse;
+ mod nemochonk;
+ mod picture;
+ mod probe;
++mod aux;
+ mod prompt;
+ mod qwen4;
+ mod flash;
