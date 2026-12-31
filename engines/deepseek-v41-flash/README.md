@@ -32,6 +32,7 @@ Custom RDNA 3 patches and benchmarks layered on top of upstream [`project-maya`]
 > - **Note on `DS4_PROF=0`:** Diagnostic profiling adds ~18% overhead when `DSpark-XS2` runs multi-row verify windows (`58.64 → 69.44 tok/s`).
 
 ## Files in This Folder
+- [IQ1_S grouped expert experiment](benchmarks/iq1s-pool/README.md) includes HIP source, build and parity harness, dual-GPU timings and the preliminary 82.74 → 87.31 tok/s combined decode result.
 - `src/ds4_standin.hpp` — AVX2/scalar evaluator for MIT LocalMaxxer `standins.bin` (`46,144 B/expert`).
 - `src/ds4_iq1s_rdna3.inc` — Zero-LDS L1 + `address_space(1)` + `RPT=2/UNR=2/BT=128` + `sudot4` `IQ1_S` kernel (`2.06×` standalone GU on `gfx1100`, `1.49×` on `gfx1101`, `diff=0.00`).
 - `benchmarks/bench_q5k_v2.hip` — Standalone `Q5_K` `LPR=8` sub-warp benchmark (`wq_b`: `+45.2%` on `gfx1100`, `+28.5%` on `gfx1101`, `rel=3.24e-07`).
