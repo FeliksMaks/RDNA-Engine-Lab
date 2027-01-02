@@ -1,0 +1,187 @@
+--- src/qwen4moe/q4_dev_forward.cpp.pre_lg	2027-01-02 15:14:14.524796687 +0100
++++ src/qwen4moe/q4_dev_forward.cpp	2027-01-02 15:14:14.539486243 +0100
+@@ -1556,14 +1556,27 @@
+         }
+         for (uint32_t il = l0; il < l1; ++il) {
+             const q4w_layer & L = V.layers[il];
+-            if ((size_t) il >= f.plan->host.layers.size() || L.gate_up_exps.type != q4::T_FITQ ||
+-                L.down_exps.type != q4::T_FITQ || L.gate_up_exps.experts == nullptr || L.down_exps.experts == nullptr ||
+-                f.tiers->lane_table(L.gate_up_exps.experts) == nullptr ||
+-                f.tiers->lane_table(L.down_exps.experts) == nullptr ||
+-                f.plan->host.layers[(size_t) il].gate_up_exps.fitq == nullptr ||
+-                f.plan->host.layers[(size_t) il].down_exps.fitq == nullptr) {
++            if ((size_t) il >= f.plan->host.layers.size()) {
+                 return false;
+             }
++            if (ln->gguf_mode) {
++                if (L.gate_up_exps.type == q4::T_FITQ || L.gate_exps.experts == nullptr ||
++                    L.up_exps.experts == nullptr || L.down_exps.experts == nullptr ||
++                    f.tiers->lane_table(L.gate_exps.experts) == nullptr ||
++                    f.tiers->lane_table(L.up_exps.experts) == nullptr ||
++                    f.tiers->lane_table(L.down_exps.experts) == nullptr) {
++                    return false;
++                }
++            } else {
++                if (L.gate_up_exps.type != q4::T_FITQ ||
++                    L.down_exps.type != q4::T_FITQ || L.gate_up_exps.experts == nullptr || L.down_exps.experts == nullptr ||
++                    f.tiers->lane_table(L.gate_up_exps.experts) == nullptr ||
++                    f.tiers->lane_table(L.down_exps.experts) == nullptr ||
++                    f.plan->host.layers[(size_t) il].gate_up_exps.fitq == nullptr ||
++                    f.plan->host.layers[(size_t) il].down_exps.fitq == nullptr) {
++                    return false;
++                }
++            }
+         }
+         const uint32_t mask = (f.do_embed ? 1u : 0u) | (f.do_head ? 2u : 0u) | (f.mtp ? 4u : 0u) |
+                               (f.skip_head_mm ? 8u : 0u) | (f.split_head ? 16u : 0u) | (f.greedy_head ? 32u : 0u) |
+@@ -1595,10 +1608,21 @@
+             const int64_t     nff  = hp.n_ff_exp[(size_t) il];
+             const int64_t     k_il = std::min<int64_t>(d.k0, hp.n_expert_used[(size_t) il]);
+             q4a_moe           e{};
+-            e.gate_up          = L.gate_up_exps;
+-            e.down             = L.down_exps;
+-            e.gate_up.experts  = static_cast<const uint8_t * const *>(f.tiers->lane_table(L.gate_up_exps.experts));
+-            e.down.experts     = static_cast<const uint8_t * const *>(f.tiers->lane_table(L.down_exps.experts));
++            if (ln->gguf_mode) {
++                e.gate         = L.gate_exps;
++                e.up           = L.up_exps;
++                e.down         = L.down_exps;
++                e.gate.experts = static_cast<const uint8_t * const *>(f.tiers->lane_table(L.gate_exps.experts));
++                e.up.experts   = static_cast<const uint8_t * const *>(f.tiers->lane_table(L.up_exps.experts));
++                e.down.experts = static_cast<const uint8_t * const *>(f.tiers->lane_table(L.down_exps.experts));
++                e.lane         = B(B_DOWN);
++            } else {
++                e.gate_up         = L.gate_up_exps;
++                e.down            = L.down_exps;
++                e.gate_up.experts = static_cast<const uint8_t * const *>(f.tiers->lane_table(L.gate_up_exps.experts));
++                e.down.experts    = static_cast<const uint8_t * const *>(f.tiers->lane_table(L.down_exps.experts));
++                e.lane            = ln->rows_pin;
++            }
+             e.cur              = B(B_CUR);
+             e.ldx              = (int32_t) d.E;
+             e.T                = (int32_t) T;
+@@ -1610,7 +1634,6 @@
+             e.lwt              = (int32_t) d.k0;
+             e.act              = B(B_GU);
+             e.lda              = (int32_t) (2 * nff);
+-            e.lane             = ln->rows_pin;
+             e.ldlane           = (int32_t) d.E;
+             e.sh               = B(B_SH);
+             e.ldh              = (int32_t) d.E;
+@@ -1844,28 +1867,57 @@
+             const int64_t     k0   = d.k0;
+             const int64_t     k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
+             ln->slots.clear();
++            ln->gguf_slots.clear();
+             ln->at.clear();
+-            for (int64_t t = 0; t < T; ++t) {
+-                for (int64_t j = 0; j < k_il; ++j) {
+-                    const int32_t x = ln->sel_pin[(size_t) (t * k0 + j)];
+-                    if (x < 0 || x >= (int32_t) d.ne || f.tiers->tier((int) il, x) != q4w_tier::ram) {
+-                        continue;
++            if (ln->gguf_mode) {
++                const int64_t nff = hp.n_ff_exp[(size_t) il];
++                for (int64_t t = 0; t < T; ++t) {
++                    for (int64_t j = 0; j < k_il; ++j) {
++                        const int32_t x = ln->sel_pin[(size_t) (t * k0 + j)];
++                        if (x < 0 || x >= (int32_t) d.ne || f.tiers->tier((int) il, x) != q4w_tier::ram) {
++                            continue;
++                        }
++                        q4_lane_gguf_slot s;
++                        s.gate   = f.tiers->expert(L.gate_exps.experts, x);
++                        s.up     = f.tiers->expert(L.up_exps.experts, x);
++                        s.down   = f.tiers->expert(L.down_exps.experts, x);
++                        s.g_rb   = L.gate_exps.row_bytes;
++                        s.u_rb   = L.up_exps.row_bytes;
++                        s.d_rb   = L.down_exps.row_bytes;
++                        s.g_type = L.gate_exps.type;
++                        s.u_type = L.up_exps.type;
++                        s.d_type = L.down_exps.type;
++                        s.n_embd = (int32_t) d.E;
++                        s.n_ff   = (int32_t) nff;
++                        s.x      = ln->cur_pin + (size_t) t * (size_t) d.E;
++                        s.d      = ln->rows_pin + (size_t) (t * k0 + j) * (size_t) d.E;
++                        ln->gguf_slots.push_back(s);
++                        ln->at.push_back(t * k0 + j);
++                    }
++                }
++            } else {
++                for (int64_t t = 0; t < T; ++t) {
++                    for (int64_t j = 0; j < k_il; ++j) {
++                        const int32_t x = ln->sel_pin[(size_t) (t * k0 + j)];
++                        if (x < 0 || x >= (int32_t) d.ne || f.tiers->tier((int) il, x) != q4w_tier::ram) {
++                            continue;
++                        }
++                        q4_lane_fitq_slot s;
++                        s.gate_up.d     = H.gate_up_exps.fitq[x];
++                        s.gate_up.base  = f.tiers->expert(L.gate_up_exps.experts, x);
++                        s.gate_up.n_in  = L.gate_up_exps.n_in;
++                        s.gate_up.n_out = L.gate_up_exps.n_out;
++                        s.down.d        = H.down_exps.fitq[x];
++                        s.down.base     = f.tiers->expert(L.down_exps.experts, x);
++                        s.down.n_in     = L.down_exps.n_in;
++                        s.down.n_out    = L.down_exps.n_out;
++                        host_signs(s.gate_up.d);
++                        host_signs(s.down.d);
++                        s.x = ln->cur_pin + (size_t) t * (size_t) d.E;
++                        s.d = ln->rows_pin + (size_t) (t * k0 + j) * (size_t) d.E;
++                        ln->slots.push_back(s);
++                        ln->at.push_back(t * k0 + j);
+                     }
+-                    q4_lane_fitq_slot s;
+-                    s.gate_up.d     = H.gate_up_exps.fitq[x];
+-                    s.gate_up.base  = f.tiers->expert(L.gate_up_exps.experts, x);
+-                    s.gate_up.n_in  = L.gate_up_exps.n_in;
+-                    s.gate_up.n_out = L.gate_up_exps.n_out;
+-                    s.down.d        = H.down_exps.fitq[x];
+-                    s.down.base     = f.tiers->expert(L.down_exps.experts, x);
+-                    s.down.n_in     = L.down_exps.n_in;
+-                    s.down.n_out    = L.down_exps.n_out;
+-                    host_signs(s.gate_up.d);
+-                    host_signs(s.down.d);
+-                    s.x = ln->cur_pin + (size_t) t * (size_t) d.E;
+-                    s.d = ln->rows_pin + (size_t) (t * k0 + j) * (size_t) d.E;
+-                    ln->slots.push_back(s);
+-                    ln->at.push_back(t * k0 + j);
+                 }
+             }
+             ln->s_read += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+@@ -1878,17 +1930,21 @@
+                 emit_sh_down(L, sh_gu);
+                 f.fb->set_fast_class(q4fast_experts);
+                 f.fb->set_fast(true);
+-                gs.split_down[idx] = q4_dev_fitq_moe_down_split(*f.ops, f.L, e, 1) ? 1u : 0u;
++                gs.split_down[idx] = (!ln->gguf_mode && q4_dev_fitq_moe_down_split(*f.ops, f.L, e, 1)) ? 1u : 0u;
+             });
+             const auto tc0 = std::chrono::steady_clock::now();
+-            if (!ln->slots.empty()) {
++            const size_t n_cpu_slots = ln->gguf_mode ? ln->gguf_slots.size() : ln->slots.size();
++            if (n_cpu_slots > 0) {
+                 if (ln->gguf_mode) {
+-            q4_lane_gguf_slots(ln->gguf_slots.data(), (int32_t) ln->gguf_slots.size(), ln->pool);
+-        } else {
+-            q4_lane_fitq_slots(ln->slots.data(), (int32_t) ln->slots.size(), ln->pool);
+-        }
++                    q4_lane_gguf_slots(ln->gguf_slots.data(), (int32_t) ln->gguf_slots.size(), ln->pool);
++                } else {
++                    q4_lane_fitq_slots(ln->slots.data(), (int32_t) ln->slots.size(), ln->pool);
++                }
+             }
+             const auto tc1 = std::chrono::steady_clock::now();
++            if (ln->gguf_mode && n_cpu_slots > 0) {
++                f.ops->copy(f.L, B(B_DOWN), ln->rows_pin, (size_t) (T * k0 * d.E) * sizeof(float));
++            }
+             run_or_capture(gs.post_lane[idx], [&] {
+                 q4a_moe e = make_moe(il);
+                 f.fb->set_fast_class(q4fast_experts);
+@@ -1903,8 +1959,8 @@
+                     emit_tail();
+                 }
+             });
+-            if (!ln->slots.empty()) {
+-                ln->n_slots  += ln->slots.size();
++            if (n_cpu_slots > 0) {
++                ln->n_slots  += n_cpu_slots;
+                 ln->n_layers += 1;
+                 ln->s_cpu    += std::chrono::duration<double>(tc1 - tc0).count();
+                 ln->s_up     += std::chrono::duration<double>(std::chrono::steady_clock::now() - tc1).count();

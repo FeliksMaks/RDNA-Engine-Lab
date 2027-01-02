@@ -1,0 +1,168 @@
+--- src/qwen4moe/gpu/q4g_hc.cu.pre_agnes	2027-01-02 14:33:45.933321160 +0100
++++ src/qwen4moe/gpu/q4g_hc.cu	2027-01-02 15:20:27.639282277 +0100
+@@ -49,8 +49,165 @@
+ }
+ #endif
+ 
++
++#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
++__device__ __forceinline__ float agnes_h2f(uint16_t h) { _Float16 f; memcpy(&f, &h, 2); return (float) f; }
++__device__ __forceinline__ uint16_t agnes_u16(const uint8_t * p) { uint16_t v; memcpy(&v, p, 2); return v; }
++// Fast Q8_0 hc_up_mix for n_in = 320 (nb=10 blocks of 32), hc = 4: stages lo[320] ONCE in LDS (1.28 KB),
++// each 16-lane group owns 1 output element i and streams all 4 hc rows with zero barriers inside the loop!
++__global__ void Q4_LAUNCH_BOUNDS(256) agnes_hc_up_mix_q8_0_320_entry(const q4a_hc_mix a) {
++    __shared__ float s_lo[320];
++    const int tid = threadIdx.x;
++    const int t   = blockIdx.y;
++    const float * lo = a.lo + (int64_t) t * a.ldl;
++    for (int j = tid; j < 320; j += 256) s_lo[j] = lo[j];
++    __syncthreads();
++
++    const int grp  = tid >> 4;   // 0..15
++    const int lane = tid & 15;   // 0..15 (only 0..9 active for 10 blocks)
++    const int i    = blockIdx.x * 16 + grp;
++    if (i >= a.n_embd) return;
++
++    const float * xn = a.xn + (int64_t) t * a.ldx;
++    const uint64_t rb = a.w_up.row_bytes;
++    const float sc_w  = a.w_up.scale;
++    float sum = 0.0f;
++    for (int s = 0; s < a.hc; ++s) {
++        float acc = 0.0f;
++        if (lane < 10) {
++            const uint8_t * blk = a.w_up.data + (uint64_t) (s * a.n_embd + i) * rb + (uint64_t) lane * 34u;
++            const float d = agnes_h2f(agnes_u16(blk));
++            const int8_t * qs = reinterpret_cast<const int8_t *>(blk + 2);
++            const float * xp = s_lo + (lane << 5);
++            float bs = 0.0f;
++            #pragma unroll
++            for (int k = 0; k < 32; ++k) bs = q4_fma((float) qs[k], xp[k], bs);
++            acc = d * bs;
++        }
++        acc += __shfl_xor(acc, 8, 32);
++        acc += __shfl_xor(acc, 4, 32);
++        acc += __shfl_xor(acc, 2, 32);
++        acc += __shfl_xor(acc, 1, 32);
++        if (lane == 0) {
++            const float gate = acc * sc_w;
++            sum += xn[s * a.n_embd + i] * q4x_sigmoid(gate);
++        }
++    }
++    if (lane == 0) {
++        a.mixed[(int64_t) t * a.ldm + i] = sum * (1.0f / (float) a.hc);
++    }
++}
++
++__device__ __forceinline__ int32_t agnes_dot4_ii8(int32_t a, int32_t b, int32_t c) {
++    return __builtin_amdgcn_sudot4(true, (uint32_t) a, true, b, c, false);
++}
++__device__ __forceinline__ uint32_t agnes_u32(const uint8_t * p) { uint32_t v; memcpy(&v, p, 4); return v; }
++__device__ __forceinline__ float agnes_grp10_sum(float v, int b) {
++    float s = v;
++    float t = __shfl_down(s, 5, 32);
++    if (b < 5) s += t;
++    t = __shfl_down(s, 3, 32);
++    if (b < 2) s += t;
++    t = __shfl_down(s, 1, 32);
++    if (b == 0) s += t;
++    t = __shfl_down(s, 2, 32);
++    if (b == 0) s += t;
++    return s;
++}
++
++// V2: 3 output elements per 32-lane wave (lr=0..2, b=0..9 -> 93.75% active lanes!),
++// lo[320] quantized ONCE per CTA into LDS int8x4 (360 bytes!), 8x sudot4 per Q8_0 block!
++__global__ void Q4_LAUNCH_BOUNDS(256) agnes_hc_up_mix_q8_0_320_v2_entry(const q4a_hc_mix a) {
++    __shared__ int32_t s_xq[80];
++    __shared__ float   s_sx[10];
++    const int tid  = threadIdx.x;
++    const int t    = blockIdx.y;
++    const int w32  = tid >> 5;
++    const int lane = tid & 31;
++    const float * lo = a.lo + (int64_t) t * a.ldl;
++    // 8 warps quantize 10 blocks of 32 floats
++    for (int blk = w32; blk < 10; blk += 8) {
++        const float v = lo[blk * 32 + lane];
++        float am = fabsf(v);
++        am = fmaxf(am, __shfl_xor(am, 16, 32));
++        am = fmaxf(am, __shfl_xor(am, 8, 32));
++        am = fmaxf(am, __shfl_xor(am, 4, 32));
++        am = fmaxf(am, __shfl_xor(am, 2, 32));
++        am = fmaxf(am, __shfl_xor(am, 1, 32));
++        const float d   = am > 0.0f ? (am / 127.0f) : 0.0f;
++        const float id  = am > 0.0f ? (127.0f / am) : 0.0f;
++        const int32_t q = max(-127, min(127, (int) rintf(v * id)));
++        const int32_t b0 = (q & 0xff) |
++                           ((__shfl_down(q, 1, 32) & 0xff) << 8) |
++                           ((__shfl_down(q, 2, 32) & 0xff) << 16) |
++                           ((__shfl_down(q, 3, 32) & 0xff) << 24);
++        if ((lane & 3) == 0) s_xq[blk * 8 + (lane >> 2)] = b0;
++        if (lane == 0) s_sx[blk] = d;
++    }
++    __syncthreads();
++
++    const int gw   = (blockIdx.x * 8) + w32;
++    const int lr   = lane / 10;
++    const int b    = lane - lr * 10;
++    const int i    = gw * 3 + lr;
++    const bool act = (lr < 3) && (i < a.n_embd);
++
++    const float * xn   = a.xn + (int64_t) t * a.ldx;
++    const uint64_t rb  = a.w_up.row_bytes;
++    const float sc_w   = a.w_up.scale;
++    const int32_t * xp = s_xq + b * 8;
++    const float sxb    = act ? s_sx[b] : 0.0f;
++
++    float sum = 0.0f;
++    #pragma unroll
++    for (int s = 0; s < 4; ++s) {
++        float acc = 0.0f;
++        if (act) {
++            const uint8_t * blk = a.w_up.data + (uint64_t) (s * a.n_embd + i) * rb + (uint64_t) b * 34u;
++            const float d = agnes_h2f(agnes_u16(blk));
++            int32_t is = 0;
++            #pragma unroll
++            for (int k = 0; k < 8; ++k) {
++                is = agnes_dot4_ii8((int32_t) agnes_u32(blk + 2 + k * 4), xp[k], is);
++            }
++            acc = d * sxb * (float) is;
++        }
++        acc = agnes_grp10_sum(acc, b);
++        if (b == 0 && act) {
++            sum += xn[s * a.n_embd + i] * q4x_sigmoid(acc * sc_w);
++        }
++    }
++    if (b == 0 && act) {
++        a.mixed[(int64_t) t * a.ldm + i] = sum * 0.25f;
++    }
++}
++#endif
++
+ void q4g_hc_up_mix(q4g_stream_t s, const q4a_hc_mix & a) {
+     q4a_check_hc_mix(a);
++#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
++    static const bool agnes_hc = [] {
++        const char * e = std::getenv("MAYA_AGNES_WAVE32");
++        return e == nullptr || std::atoi(e) != 0;
++    }();
++    static const bool agnes_hc_v2 = [] {
++        const char * e = std::getenv("MAYA_AGNES_HC_V2");
++        return e == nullptr || std::atoi(e) != 0;
++    }();
++    if (agnes_hc && a.w_up.type == q4::T_Q8_0 && a.w_up.n_in == 320 && a.w_up.row_bytes == 340u && a.T <= 8 && a.hc == 4) {
++        if (agnes_hc_v2) {
++            const unsigned gx = (unsigned) ((a.n_embd + 23) / 24);
++            auto * kh = &agnes_hc_up_mix_q8_0_320_v2_entry;
++            Q4_LAUNCH(kh, dim3(gx, (unsigned) a.T, 1u), dim3(256u), 0u, s, a);
++        } else {
++            const unsigned gx = (unsigned) ((a.n_embd + 15) / 16);
++            auto * kh = &agnes_hc_up_mix_q8_0_320_entry;
++            Q4_LAUNCH(kh, dim3(gx, (unsigned) a.T, 1u), dim3(256u), 0u, s, a);
++        }
++        Q4G_CHECK(Q4G(GetLastError)());
++        return;
++    }
++#endif
+ #if defined(Q4_HCA)
+     // The AMD body (gpu/q4k_hc_amd.h): a gate row read once for 16 tokens, bit for bit the canonical result. It needs
+     // the 16-segments-of-16 rank and a chunk of at least 16 tokens; a shorter chunk keeps the canonical body, where the

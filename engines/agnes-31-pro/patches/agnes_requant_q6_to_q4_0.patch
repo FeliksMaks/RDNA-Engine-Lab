@@ -1,0 +1,75 @@
+--- src/qwen4moe/q4_dev_weights.h.pre_q6q4	2027-01-02 14:53:14.908763225 +0100
++++ src/qwen4moe/q4_dev_weights.h	2027-01-02 14:53:14.925069068 +0100
+@@ -123,6 +123,7 @@
+     bool                    bp4_head = false;    // FITQ plain8 output.weight split in-place into [hi4 | lo4] planes
+     bool                    fitq_repack = false; // FITQ stream repacked in-place to warp-tile IMMA order at upload
+     bool                    mtp_q4  = false;     // external Q8_0 MTP dense/head converted at load to T_Q4_0
++    bool                    q6_to_q4 = false;    // dense T_Q6_K converted at load to T_Q4_0 (MAYA_AGNES_REQUANT_Q6=1)
+     uint64_t                expert_bytes = 0;    // experts: bytes of one expert (n_out * row_bytes)
+     bool                    slots = false;       // experts: per-expert device slots and a table of their pointers
+                                                  // (not every expert resident, or too large for one allocation)
+--- src/qwen4moe/q4_dev_weights.cpp.pre_q6q4	2027-01-02 14:53:14.909151227 +0100
++++ src/qwen4moe/q4_dev_weights.cpp	2027-01-02 14:53:14.925776174 +0100
+@@ -555,6 +555,30 @@
+             }
+         }
+     }
++    {
++        const char * rq_e = std::getenv("MAYA_AGNES_REQUANT_Q6");
++        const bool rq_on = rq_e != nullptr && (std::atoi(rq_e) != 0 || std::strcmp(rq_e, "q4_0") == 0);
++        const char * kh_e = std::getenv("MAYA_AGNES_KEEP_HEAD_Q6");
++        const bool keep_head = kh_e != nullptr && std::atoi(kh_e) != 0;
++        if (rq_on) {
++            uint64_t saved = 0; int cnt = 0;
++            for (q4w_tensor & e : p.tensors) {
++                if (e.kind == q4w_kind::raw && !e.experts && !e.is_fitq() && e.t != nullptr &&
++                    e.t->type == q4::T_Q6_K && e.t->n_dims >= 2 && e.t->ne[0] > 0 && (e.t->ne[0] % 256) == 0 &&
++                    e.t != w.tok_embd && e.t != w.mtp_tok_embd && !(keep_head && e.t == w.output)) {
++                    const uint64_t nb_bytes = (uint64_t) e.t->nrows() * ((uint64_t) (e.t->ne[0] / 32) * 18ull);
++                    if (e.bytes > nb_bytes) saved += (e.bytes - nb_bytes);
++                    e.q6_to_q4 = true;
++                    e.bytes    = nb_bytes;
++                    ++cnt;
++                }
++            }
++            if (cnt > 0) {
++                std::fprintf(stderr, "maya-qwen4moe: MAYA_AGNES_REQUANT_Q6=1: converting %d dense Q6_K tensors -> Q4_0 (saves %.2f MiB VRAM, keep_head=%d)\n",
++                             cnt, (double) saved / (1024.0 * 1024.0), keep_head ? 1 : 0);
++            }
++        }
++    }
+     if (opt.bp4_head && w.output != nullptr && w.output->fq != nullptr && !w.output_tied) {
+         const q4::fitq_matrix_desc & md = w.output->fq->slice(0);
+         // CUDA reads each half-row in aligned 16-byte vectors.
+@@ -1501,10 +1525,11 @@
+                     st.put(e.dptr, qbuf.data(), e.bytes);
+                     continue;
+                 }
+-                if (e.mtp_q4) {
++                if (e.mtp_q4 || e.q6_to_q4) {
++                    const uint32_t src_ty = e.q6_to_q4 ? q4::T_Q6_K : q4::T_Q8_0;
+                     const int64_t  nrows = e.t->nrows();
+                     const int64_t  n_in  = e.t->ne[0];
+-                    const uint64_t srb   = (uint64_t) (n_in / 32) * 34ull;
++                    const uint64_t srb   = e.q6_to_q4 ? (uint64_t) (n_in / 256) * 210ull : (uint64_t) (n_in / 32) * 34ull;
+                     const uint64_t drb   = (uint64_t) (n_in / 32) * 18ull;
+                     const int64_t  chunk = 4096;
+                     const unsigned hw    = std::max(1u, std::thread::hardware_concurrency());
+@@ -1516,7 +1541,7 @@
+                         auto quant_chunk = [&](int64_t a, int64_t b) {
+                             std::vector<float> frow((size_t) n_in);
+                             for (int64_t rr = a; rr < b; ++rr) {
+-                                q4::dequantize_row(q4::T_Q8_0, src + (uint64_t) (r0 + rr) * srb, frow.data(), n_in);
++                                q4::dequantize_row(src_ty, src + (uint64_t) (r0 + rr) * srb, frow.data(), n_in);
+                                 q4::quantize_row(q4::T_Q4_0, frow.data(), qbuf.data() + (uint64_t) rr * drb, n_in);
+                             }
+                         };
+@@ -1655,7 +1680,7 @@
+             if (e->dense8) {
+                 v.type      = q4::T_I8G128;
+                 v.row_bytes = q4_i8g128_row_bytes(v.n_in);
+-            } else if (e->mtp_q4) {
++            } else if (e->mtp_q4 || e->q6_to_q4) {
+                 v.type      = q4::T_Q4_0;
+                 v.row_bytes = (uint64_t) (v.n_in / 32) * 18ull;
+             }

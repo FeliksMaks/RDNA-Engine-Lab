@@ -1,0 +1,286 @@
+--- src/qwen4moe/gpu/q4g_attn_fast.cu.pre_agnes	2027-01-02 14:33:45.932937998 +0100
++++ src/qwen4moe/gpu/q4g_attn_fast.cu	2027-01-02 15:40:45.122177125 +0100
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ // Project Maya - qwen4moe
+ //
+ // gpu/q4g_attn_fast.cu - CUDA / HIP / emulation launchers for fast T = 1 GQA attention and MoE router
+@@ -588,12 +589,278 @@
+ }
+ #endif
+ 
++
++#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
++__global__ void Q4_LAUNCH_BOUNDS(32) agnes_router_512_w32_entry(const q4a_router a) {
++    const q4_item it;
++    const int t = it.bx();
++    if (t >= a.T) return;
++    const int lane = it.tid();
++    const int k_il = a.k_il > 0 ? a.k_il : a.k0;
++    const float * logits = a.logits + (int64_t) t * a.ne;
++    float lv[16];
++    float mx = q4_neg_inf();
++    Q4_UNROLL
++    for (int k = 0; k < 16; ++k) {
++        lv[k] = logits[k * 32 + lane];
++        mx = q4_max(mx, lv[k]);
++    }
++    Q4_UNROLL
++    for (int off = 16; off >= 1; off >>= 1) mx = q4_max(mx, q4_shfl_xor(it, mx, off));
++    float ev[16];
++    float sum = 0.0f;
++    Q4_UNROLL
++    for (int k = 0; k < 16; ++k) {
++        ev[k] = __expf(lv[k] - mx);
++        sum += ev[k];
++    }
++    Q4_UNROLL
++    for (int off = 16; off >= 1; off >>= 1) sum += q4_shfl_xor(it, sum, off);
++    const float inv_sum = 1.0f / sum;
++    float pm[16];
++    Q4_UNROLL
++    for (int k = 0; k < 16; ++k) pm[k] = ev[k] * inv_sum;
++    int32_t my_sel = 0;
++    float my_w = 0.0f;
++    for (int j = 0; j < a.k0; ++j) {
++        q4m_pick best{pm[0], lane};
++        Q4_UNROLL
++        for (int k = 1; k < 16; ++k) {
++            q4m_pick o{pm[k], k * 32 + lane};
++            best = q4m_pick_better(best, o);
++        }
++        Q4_UNROLL
++        for (int off = 16; off >= 1; off >>= 1) {
++            q4m_pick o{q4_shfl_xor(it, best.v, off), q4_shfl_xor(it, best.i, off)};
++            best = q4m_pick_better(best, o);
++        }
++        const int hit = ((best.i & 31) == lane) ? (best.i >> 5) : -1;
++        Q4_UNROLL
++        for (int k = 0; k < 16; ++k) {
++            if (k == hit) pm[k] = q4_neg_inf();
++        }
++        if (lane == j) { my_sel = best.i; my_w = best.v; }
++    }
++    float sp = my_w, c2 = 0.0f;
++    for (int j = 1; j < a.k0; ++j) {
++        const float wv = q4_shfl(it, my_w, j);
++        if (lane == 0) {
++            const float tt = sp + wv, z = tt - sp;
++            c2 += (sp - (tt - z)) + (wv - z);
++            sp = tt;
++        }
++    }
++    float wclamp = lane == 0 ? fmaxf(sp + c2, q4m_weight_sum_floor) : 0.0f;
++    wclamp = q4_shfl(it, wclamp, 0);
++    if (lane < a.k0) {
++        a.wts[(int64_t) t * a.k0 + lane] = my_w / wclamp;
++        a.sel[(int64_t) t * a.k0 + lane] = my_sel;
++    }
++    if (a.counts != nullptr && lane < k_il && lane < a.k0) q4_atomic_add(&a.counts[my_sel], 1);
++    if (lane == 0) a.sg[t] = 1.0f / (1.0f + __expf(-a.sg_logit[t]));
++}
++#endif
++
++#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
++// Fast 256-thread (8 wave32, 2 logits/thread) softmax + top-k for ne=512, k0<=16!
++// Cuts 16 __expf + 14x16 rescans/thread down to 2 __expf + local-max-cached top-k.
++__global__ void Q4_LAUNCH_BOUNDS(256) agnes_router_512_w256_entry(const q4a_router a) {
++    __shared__ float   s_val[8];
++    __shared__ int32_t s_idx[8];
++    const q4_item it;
++    const int t = blockIdx.x;
++    if (t >= a.T) return;
++    const int tid  = threadIdx.x;
++    const int w    = tid >> 5;
++    const int lane = tid & 31;
++    const int k_il = a.k_il > 0 ? a.k_il : a.k0;
++    const float * logits = a.logits + (int64_t) t * a.ne;
++
++    float l0 = logits[tid];
++    float l1 = logits[tid + 256];
++    float mx = q4_max(l0, l1);
++    Q4_UNROLL
++    for (int off = 16; off >= 1; off >>= 1) mx = q4_max(mx, __shfl_xor(mx, off, 32));
++    if (lane == 0) s_val[w] = mx;
++    __syncthreads();
++    if (w == 0) {
++        float m = lane < 8 ? s_val[lane] : q4_neg_inf();
++        m = q4_max(m, __shfl_xor(m, 4, 32));
++        m = q4_max(m, __shfl_xor(m, 2, 32));
++        m = q4_max(m, __shfl_xor(m, 1, 32));
++        if (lane == 0) s_val[0] = m;
++    }
++    __syncthreads();
++    mx = s_val[0];
++
++    float e0 = __expf(l0 - mx);
++    float e1 = __expf(l1 - mx);
++    float sum = e0 + e1;
++    Q4_UNROLL
++    for (int off = 16; off >= 1; off >>= 1) sum += __shfl_xor(sum, off, 32);
++    if (lane == 0) s_val[w] = sum;
++    __syncthreads();
++    if (w == 0) {
++        float sm = lane < 8 ? s_val[lane] : 0.0f;
++        sm += __shfl_xor(sm, 4, 32);
++        sm += __shfl_xor(sm, 2, 32);
++        sm += __shfl_xor(sm, 1, 32);
++        if (lane == 0) s_val[0] = 1.0f / sm;
++    }
++    __syncthreads();
++    const float inv_sum = s_val[0];
++    e0 *= inv_sum;
++    e1 *= inv_sum;
++
++    int32_t my_sel = 0;
++    float   my_w   = 0.0f;
++    for (int j = 0; j < a.k0; ++j) {
++        q4m_pick best = q4m_pick_better(q4m_pick{e0, tid}, q4m_pick{e1, tid + 256});
++        Q4_UNROLL
++        for (int off = 16; off >= 1; off >>= 1) {
++            q4m_pick o{__shfl_xor(best.v, off, 32), __shfl_xor(best.i, off, 32)};
++            best = q4m_pick_better(best, o);
++        }
++        if (lane == 0) { s_val[w] = best.v; s_idx[w] = best.i; }
++        __syncthreads();
++        if (w == 0) {
++            q4m_pick b{lane < 8 ? s_val[lane] : q4_neg_inf(), lane < 8 ? s_idx[lane] : 0x7fffffff};
++            Q4_UNROLL
++            for (int off = 4; off >= 1; off >>= 1) {
++                q4m_pick o{__shfl_xor(b.v, off, 32), __shfl_xor(b.i, off, 32)};
++                b = q4m_pick_better(b, o);
++            }
++            if (lane == 0) { s_val[0] = b.v; s_idx[0] = b.i; }
++        }
++        __syncthreads();
++        const float   wv = s_val[0];
++        const int32_t wi = s_idx[0];
++        if (wi == tid) e0 = q4_neg_inf();
++        else if (wi == tid + 256) e1 = q4_neg_inf();
++        if (tid == j) { my_sel = wi; my_w = wv; }
++    }
++    if (w == 0) {
++        float sp = my_w, c2 = 0.0f;
++        for (int j = 1; j < a.k0; ++j) {
++            const float wv = __shfl(my_w, j, 32);
++            if (lane == 0) {
++                const float tt = sp + wv, z = tt - sp;
++                c2 += (sp - (tt - z)) + (wv - z);
++                sp = tt;
++            }
++        }
++        float wclamp = lane == 0 ? fmaxf(sp + c2, q4m_weight_sum_floor) : 0.0f;
++        wclamp = __shfl(wclamp, 0, 32);
++        if (lane < a.k0) {
++            a.wts[(int64_t) t * a.k0 + lane] = my_w / wclamp;
++            a.sel[(int64_t) t * a.k0 + lane] = my_sel;
++        }
++        if (a.counts != nullptr && lane < k_il && lane < a.k0) q4_atomic_add(&a.counts[my_sel], 1);
++        if (lane == 0) a.sg[t] = 1.0f / (1.0f + __expf(-a.sg_logit[t]));
++    }
++}
++
++// Also a zero-LDS local-max-cached Wave32 variant (0 __syncthreads(), 14x fewer rescans!)
++__global__ void Q4_LAUNCH_BOUNDS(32) agnes_router_512_w32_v2_entry(const q4a_router a) {
++    const q4_item it;
++    const int t = it.bx();
++    if (t >= a.T) return;
++    const int lane = it.tid();
++    const int k_il = a.k_il > 0 ? a.k_il : a.k0;
++    const float * logits = a.logits + (int64_t) t * a.ne;
++    float lv[16];
++    float mx = q4_neg_inf();
++    Q4_UNROLL
++    for (int k = 0; k < 16; ++k) {
++        lv[k] = logits[k * 32 + lane];
++        mx = q4_max(mx, lv[k]);
++    }
++    Q4_UNROLL
++    for (int off = 16; off >= 1; off >>= 1) mx = q4_max(mx, q4_shfl_xor(it, mx, off));
++    float ev[16];
++    float sum = 0.0f;
++    Q4_UNROLL
++    for (int k = 0; k < 16; ++k) {
++        ev[k] = __expf(lv[k] - mx);
++        sum += ev[k];
++    }
++    Q4_UNROLL
++    for (int off = 16; off >= 1; off >>= 1) sum += q4_shfl_xor(it, sum, off);
++    const float inv_sum = 1.0f / sum;
++    q4m_pick lbest{ev[0] * inv_sum, lane};
++    Q4_UNROLL
++    for (int k = 0; k < 16; ++k) {
++        ev[k] *= inv_sum;
++        if (k > 0) lbest = q4m_pick_better(lbest, q4m_pick{ev[k], k * 32 + lane});
++    }
++    int32_t my_sel = 0;
++    float   my_w   = 0.0f;
++    for (int j = 0; j < a.k0; ++j) {
++        q4m_pick best = lbest;
++        Q4_UNROLL
++        for (int off = 16; off >= 1; off >>= 1) {
++            q4m_pick o{q4_shfl_xor(it, best.v, off), q4_shfl_xor(it, best.i, off)};
++            best = q4m_pick_better(best, o);
++        }
++        if ((best.i & 31) == lane) {
++            const int hit = best.i >> 5;
++            ev[hit] = q4_neg_inf();
++            lbest = q4m_pick{ev[0], lane};
++            Q4_UNROLL
++            for (int k = 1; k < 16; ++k) lbest = q4m_pick_better(lbest, q4m_pick{ev[k], k * 32 + lane});
++        }
++        if (lane == j) { my_sel = best.i; my_w = best.v; }
++    }
++    float sp = my_w, c2 = 0.0f;
++    for (int j = 1; j < a.k0; ++j) {
++        const float wv = q4_shfl(it, my_w, j);
++        if (lane == 0) {
++            const float tt = sp + wv, z = tt - sp;
++            c2 += (sp - (tt - z)) + (wv - z);
++            sp = tt;
++        }
++    }
++    float wclamp = lane == 0 ? fmaxf(sp + c2, q4m_weight_sum_floor) : 0.0f;
++    wclamp = q4_shfl(it, wclamp, 0);
++    if (lane < a.k0) {
++        a.wts[(int64_t) t * a.k0 + lane] = my_w / wclamp;
++        a.sel[(int64_t) t * a.k0 + lane] = my_sel;
++    }
++    if (a.counts != nullptr && lane < k_il && lane < a.k0) q4_atomic_add(&a.counts[my_sel], 1);
++    if (lane == 0) a.sg[t] = 1.0f / (1.0f + __expf(-a.sg_logit[t]));
++}
++#endif
++
+ void q4g_router_fast(q4g_stream_t s, const q4a_router & a) {
+     q4a_check_router(a);
+ #if defined(Q4_GPU_CUDA)
+     auto * kw = &q4k_router_fast_warp_entry;
+     Q4_LAUNCH(kw, dim3((unsigned) a.T), dim3(32u), 0, s, a);
+ #else
++#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
++    static const bool agnes_r512 = [] {
++        const char * e = std::getenv("MAYA_AGNES_WAVE32");
++        return e == nullptr || std::atoi(e) != 0;
++    }();
++    static const int agnes_rv2 = [] {
++        const char * e = std::getenv("MAYA_AGNES_ROUTER_V2");
++        return (e == nullptr || *e == '\0') ? 0 : std::atoi(e);
++    }();
++    if (agnes_r512 && a.ne == 512 && a.k0 <= 16) {
++        if (agnes_rv2 == 2) {
++            auto * k2 = &agnes_router_512_w256_entry;
++            Q4_LAUNCH(k2, dim3((unsigned) a.T), dim3(256u), 0, s, a);
++        } else if (agnes_rv2 == 1) {
++            auto * k1 = &agnes_router_512_w32_v2_entry;
++            Q4_LAUNCH(k1, dim3((unsigned) a.T), dim3(32u), 0, s, a);
++        } else {
++            auto * kw = &agnes_router_512_w32_entry;
++            Q4_LAUNCH(kw, dim3((unsigned) a.T), dim3(32u), 0, s, a);
++        }
++        Q4G_CHECK(Q4G(GetLastError)());
++        return;
++    }
++#endif
+     const size_t lds = (256u + 16u + 16u + 16u) * sizeof(float);
+     auto *       k   = &q4k_router_fast_entry<q4k_attn_fast_nt>;
+     Q4_LAUNCH(k, dim3((unsigned) a.T), dim3((unsigned) q4k_attn_fast_nt), lds, s, a);

@@ -1,0 +1,37 @@
+--- src/qwen4moe/gpu/q4g_attn.cu.pre_agnes	2027-01-02 14:33:45.932426167 +0100
++++ src/qwen4moe/gpu/q4g_attn.cu	2027-01-02 14:33:45.942572038 +0100
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ // Project Maya - qwen4moe
+ //
+ // q4g_attn.cu - the CUDA / HIP / emulation entry points and launchers of the attention kernels (gpu/q4k_attn.h,
+@@ -117,8 +118,12 @@
+     if (q4k_packed(a0.kv) && a0.kv.hd != 256) throw q4::error("packed KV requires head dimension 256");
+     auto * packed = q4k_packed(a0.kv) ? q4g_packed_fn<64>(a0.kv.k_bits, a0.kv.v_bits) : nullptr;
+ #if defined(Q4_GPU_HIP)
+-    // Keep the logical warps in a wave64 on the same selected row.
+-    constexpr q4g_partial_fn decode = nullptr;
++    static const bool agnes_attn_split = [] {
++        const char * e = std::getenv("MAYA_AGNES_ATTN_SPLIT");
++        return e == nullptr || std::atoi(e) != 0;
++    }();
++    auto * decode = (agnes_attn_split && packed && (a0.nh / a0.kv.nkv) % 2 == 0)
++                       ? q4g_packed_fn<256>(a0.kv.k_bits, a0.kv.v_bits) : nullptr;
+ #else
+     auto * decode = packed && (a0.nh / a0.kv.nkv) % 2 == 0
+                        ? q4g_packed_fn<256>(a0.kv.k_bits, a0.kv.v_bits) : nullptr;
+@@ -172,12 +177,12 @@
+     q4g_check_kernel(&q4k_plan_entry, 1, "CLOCK plan");
+     q4g_check_kernel(&q4k_gather_entry, 128, "CLOCK gather");
+     q4g_check_kernel(&q4k_packed_entry<64, 0, 0>, 64, "standard packed attention");
+-#if !defined(Q4_GPU_HIP)
++#if 1
+     q4g_check_kernel(&q4k_packed_entry<256, 0, 0>, 256, "standard packed decode");
+ #endif
+     q4::for_each_kvarn_pair([](int k, int v) {
+         q4g_check_kernel(q4g_packed_fn<64>(k, v), 64, "KVarN attention");
+-#if !defined(Q4_GPU_HIP)
++#if 1
+         q4g_check_kernel(q4g_packed_fn<256>(k, v), 256, "KVarN decode");
+ #endif
+     });

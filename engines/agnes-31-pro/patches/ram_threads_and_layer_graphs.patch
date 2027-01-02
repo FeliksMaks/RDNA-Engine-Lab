@@ -1,0 +1,31 @@
+--- src/qwen4moe/q4_dev_backend.cpp.pre_iq1s	2027-01-02 15:08:14.053152891 +0100
++++ src/qwen4moe/q4_dev_backend.cpp	2027-01-02 15:14:14.538211546 +0100
+@@ -5438,7 +5438,14 @@
+         }
+         // the host's side: a pool over the cores the system reports (or --lane-threads), the signs of the RAM-held
+         // experts copied out of the mapped file, one lane per device part
+-        lane_pool_.reset(new q4_lane_pool(opt_.lane_threads > 0 ? opt_.lane_threads : 0));
++        int ram_th = opt_.lane_threads > 0 ? opt_.lane_threads : 0;
++        if (const char * e = std::getenv("MAYA_Q4_RAM_THREADS"); e != nullptr && *e != '\0') {
++            const int v = std::atoi(e);
++            if (v >= 1 && v <= 64) {
++                ram_th = v;
++            }
++        }
++        lane_pool_.reset(new q4_lane_pool(ram_th));
+         if (m_.file().is_fitq())
+         for (uint32_t il = 0; il < plan_.n_planned && il < plan_.host.layers.size(); ++il) {
+             const q4w_layer & H = plan_.host.layers[il];
+@@ -5497,8 +5504,11 @@
+                 const char * lg_env = std::getenv("MAYA_Q4_WSL2_LAYER_GRAPHS");
+                 const bool   lg_on  = (lg_env == nullptr || std::atoi(lg_env) != 0);
+                 const bool   wsl_sy = (q4::os::query_memory().wsl == 2 && parts_[(size_t) d].di.backend == "sycl");
++                const char * glg_env = std::getenv("MAYA_Q4_GGUF_LAYER_GRAPHS");
++                const bool   hip_gguf_lg = (glg_env != nullptr && std::atoi(glg_env) != 0) &&
++                                           parts_[(size_t) d].di.backend == "hip" && l.gguf_mode;
+                 l.wsl2_sycl_fast    = sd_on && wsl_sy && l.rows_pin != nullptr;
+-                l.layer_graphs_ok   = lg_on && wsl_sy && parts_[(size_t) d].graphs &&
++                l.layer_graphs_ok   = ((lg_on && wsl_sy) || hip_gguf_lg) && parts_[(size_t) d].graphs &&
+                                       l.sel_pin != nullptr && l.cur_pin != nullptr && l.rows_pin != nullptr;
+             }
+ #endif

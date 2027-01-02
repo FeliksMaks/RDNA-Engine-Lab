@@ -1,0 +1,23 @@
+--- src/qwen4moe/gpu/q4g_gemvf.cu.pre_agnes	2027-01-02 14:24:41.955310854 +0100
++++ src/qwen4moe/gpu/q4g_gemvf.cu	2027-01-02 14:53:14.926285391 +0100
+@@ -14,6 +14,7 @@
+ // work-group), NT = 256, the plan's group-local memory (at most 16 KB of staging plus the partial sums).
+ 
+ #include "q4k_gemvf.h"
++#include "q4k_agnes_rdna3.h"
+ 
+ #include <string>
+ 
+@@ -165,6 +166,12 @@
+         Q4G_CHECK(Q4G(GetLastError)());
+         return;
+     }
++#endif
++#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
++    if (force_g == 0 && force_nck == 0 && (q4_agnes::try_launch_q6k(s, a, prec) || q4_agnes::try_launch_q4_0(s, a, prec))) {
++        Q4G_CHECK(Q4G(GetLastError)());
++        return;
++    }
+ #endif
+     q4a_gemvf g;
+     g.mm    = a;

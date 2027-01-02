@@ -1,0 +1,74 @@
+--- src/qwen4moe/gpu/q4g_ctx.cu.pre_citri	2027-01-02 15:07:33.416135814 +0100
++++ src/qwen4moe/gpu/q4g_ctx.cu	2027-01-02 15:07:33.451483579 +0100
+@@ -25,6 +25,9 @@
+ #include <set>
+ #include <string>
+ #include <utility>
++#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU) && defined(__linux__)
++#include <time.h>
++#endif
+ 
+ namespace {
+ 
+@@ -315,6 +318,18 @@
+                           (unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID);
+             d.sysfs = pci;
+ #endif
++#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
++            static const bool sched_spin = []() {
++                const char * e = std::getenv("MAYA_Q4_SCHED_SPIN");
++                return e != nullptr && *e != '\0' && std::atoi(e) != 0;
++            }();
++            if (sched_spin) {
++                const q4g_error_t sf = Q4G(SetDeviceFlags)(Q4G(DeviceScheduleSpin));
++                if (sf != Q4G(Success) && sf != Q4G(ErrorSetOnActiveProcess)) {
++                    (void) Q4G(GetLastError)();
++                }
++            }
++#endif
+             for (int k = 0; k < q4_n_queues; ++k) {
+                 Q4G_CTX(Q4G(StreamCreateWithFlags)(&d.q[k], Q4G(StreamNonBlocking)));
+             }
+@@ -820,7 +835,41 @@
+ }
+ 
+ void q4g_ops_base::sync(const q4_launch & l) {
+-    Q4G_CTX(Q4G(StreamSynchronize)(p_->native(l)));
++    const q4g_stream_t s = p_->native(l);
++#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU) && defined(__linux__)
++    static const uint64_t poll_ns = []() -> uint64_t {
++        const char * e = std::getenv("MAYA_Q4_SPIN_SYNC_MS");
++        if (e == nullptr || *e == '\0') {
++            return 0u;
++        }
++        const double ms = std::atof(e);
++        return ms > 0.0 ? (uint64_t) (ms * 1e6) : 0u;
++    }();
++    if (poll_ns > 0u) {
++        struct timespec ts0{};
++        clock_gettime(CLOCK_MONOTONIC, &ts0);
++        const uint64_t t0 = (uint64_t) ts0.tv_sec * 1000000000ull + (uint64_t) ts0.tv_nsec;
++        for (;;) {
++            const q4g_error_t e = Q4G(StreamQuery)(s);
++            if (e == Q4G(Success)) {
++                return;
++            }
++            if (e != Q4G(ErrorNotReady)) {
++                ctx_fail("StreamQuery", e);
++            }
++#if defined(__x86_64__)
++            __builtin_ia32_pause();
++#endif
++            struct timespec ts1{};
++            clock_gettime(CLOCK_MONOTONIC, &ts1);
++            const uint64_t now = (uint64_t) ts1.tv_sec * 1000000000ull + (uint64_t) ts1.tv_nsec;
++            if (now - t0 >= poll_ns) {
++                break;
++            }
++        }
++    }
++#endif
++    Q4G_CTX(Q4G(StreamSynchronize)(s));
+ }
+ 
+ void q4g_ops_base::graph_begin(const q4_launch & l) {
