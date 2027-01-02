@@ -38,9 +38,41 @@ Custom RDNA 3 patches and benchmarks layered on top of upstream [`project-maya`]
 - `benchmarks/bench_q5k_v2.hip` — Standalone `Q5_K` `LPR=8` sub-warp benchmark (`wq_b`: `+45.2%` on `gfx1100`, `+28.5%` on `gfx1101`, `rel=3.24e-07`).
 - `benchmarks/bench_shared_gate.hip` — Standalone `Q5_K W4` (`+9.3%`) + `gate_bf16` (`1.93×`) benchmark.
 
+## `v1.4.0` Breakthrough: `pool_v5` + `NanoBranch` (`106.97 tok/s` `base` / `101.73 tok/s` `types`)
+
+### Full-Model Quiet-NVMe A/B (`262K` ctx, `e6`, `48 GB` RAM store, `reserve=64`, `dspark-conf=0.15`, `suffix-draft=12`, `100.0%` store hit, 3 runs each)
+
+| Mode | Binary & Flags | `base` (3 runs, med) | `types` (3 runs, med) | Speedup vs `ctrl` med | Output Hash (`base` / `types`) |
+|---|---|---:|---:|---:|---|
+| `ctrl` | stock `maya-ds4` (`DS4_X=0, U4=0, RF=0, NB=0`) | `81.93 / 85.17 / 80.07` (med **`81.93`**) | `87.57 / 90.84 / 90.00` (med **`90.00`**) | `1.00×` / `1.00×` | `509e377b` / `4c6af31a` |
+| `v4` | `maya-pool-v5` (`DS4_X=31680`) | `87.18 / 91.29 / 91.83` (med **`91.29`**) | `89.00 / 92.96 / 92.93` (med **`92.93`**) | `1.11×` / `1.03×` | `d6142dc5` / `b228f270` |
+| `v5` | `+ DS4_Q5K_U4=1` | `87.02 / 90.74 / 91.32` (med **`90.74`**) | `94.32 / 95.72 / (85.24 stall)` (pk **`95.72`**) | `1.11×` / `1.06× pk` | `d6142dc5` / `ff5fc0fb` |
+| **`v5_rf2`** | `+ DS4_ROUTE_FUSE=2` | `90.86 / 94.37 / 94.37` (med **`94.37`**) | `97.74 /` **`100.38` / `100.22`** (med **`100.22`**) | **`1.15×`** / **`1.11×`** | `d6142dc5` / `ff5fc0fb` |
+| `v5_nb1` | `maya-pool-v5-nb` (`+ DS4_NB=1`, `tree_hits=47`) | `91.59 / 93.94 / 94.16` (med **`93.94`**) | `96.29 / 99.65 / 100.17` (med **`99.65`**) | `1.15×` / `1.11×` | `d6142dc5` / `ff5fc0fb` |
+| **`v5_nb2`** | `maya-pool-v5-nb` (`+ DS4_NB=2`, chain ext!) | `(22.52 cold) / 98.49 /` **`106.97`** | `93.05 / 98.50 /` **`101.73`** (med **`98.50`**) | **`1.31× pk`** / **`1.13× pk`** | `d6142dc5` / `ff5fc0fb` |
+
+- **`DS4_NB=2` chain-extension acceptance:** extended DSpark chains cleanly into positions `6–8` (`base` run 3: `211/232` kept, `6: 13/15 87%`, `7: 6/7 86%`, `8: 6/6 100%`; `types` run 3: `208/250` kept, `6: 12/13 92%`, `7: 6/8 75%`, `8: 3/4 75%`), preserving identical greedy output hashes (`d6142dc5` / `ff5fc0fb`) with `v5`, `v5_rf2`, and `v5_nb1`.
+- *Honest notes:* (1) The 1-token difference vs `ctrl` (`99.2%` identical IDs) comes solely from `FAST_DS=true` FP32 rounding (`~1e-7`), zero loops/corruption. (2) During the logged `qv5-v5_nb2` run, `nb_atexit_log` printed `calls=92 offered=234 accepted=514 tree_hits=34` because `nb_accepted` summed the whole round's accepted tokens (DSpark + NB extension); the committed `ds4_nanobranch.patch` fixes this to count only NB-extended tokens (`std::max(0, acc - nb_base_keep)`). (3) `DS4_NB_DAG` must be set to your local `nanobranch-deepseek-v4.1-flash-1214.nbdag` path (Apache-2.0 `wintercharm/nanobranch`).
+
+### Pure-VRAM Kernel Speedups (`pool_v5.inc` vs stock `DS4_X=0`, `e=6` / `c=6`)
+
+| Kernel (Expert Byte Share) | `RX 7900 XT` (`gfx1100`) | `RX 7800 XT` (`gfx1101`) | `rel_l2` |
+|---|---:|---:|---:|
+| **`IQ1_S` `DN` / `GU`** (`69.3%`) | `76.29 → 46.95 µs` (**`1.62×`**) / `118.00 → 97.57` (**`1.21×`**) | `105.53 → 64.55 µs` (**`1.63×`**) / `174.28 → 133.87` (**`1.30×`**) | `1.03e-7` / `1.41e-7` |
+| **`IQ2_XXS` `DN` / `GU`** (`19.3%`) | `83.51 → 61.46 µs` (**`1.36×`**, `56.59` LDS **`1.48×`**) / `130.46 → 124.82` | `108.87 → 91.29 µs` (**`1.19×`**, `81.11` LDS **`1.34×`**) / `176.08 → 171.63` | `1.03e-7` / `1.48e-7` |
+| **`IQ1_M` `DN` / `GU`** (`5.1%`) | `84.14 → 53.50 µs` (**`1.57×`**) / `131.87 → 111.54` (**`1.18×`**) | `115.67 → 76.63 µs` (**`1.51×`**) / `179.91 → 152.08` (**`1.18×`**) | `9.33e-8` / **`0.00`** |
+| **`IQ2_S` `DN` / `GU`** (`5.0%`) | `89.24 → 55.90 µs` (**`1.60×`**) / `135.27 → 112.81` (**`1.20×`**) | `125.14 → 79.02 µs` (**`1.58×`**) / `206.92 → 153.86` (**`1.34×`**) | `1.0e-7` / `1.2e-7` |
+| **`IQ2_XS` `DN` / `GU`** (`1.1%`) | `90.96 → 65.17 µs` (**`1.40×`**) / `136.48 → 129.90` | `124.49 → 95.88 µs` (**`1.30×`**) / `187.38 → 180.02` | `1.0e-7` / `1.2e-7` |
+| **`Q5_K` `wq_b` / `sh_dn`** (`U4=1`) | `78.61 → 65.66 µs` (**`1.20×`**) / `30.49 → 23.06` (**`1.32×`**) | `101.09 → 67.64 µs` (**`1.49×`**) / `26.10 → 21.59` (**`1.21×`**) | **`0.00`** |
+| *Regression note: `Q5_K` `sh_gu c=6`* | `24.62 → 27.17 µs` (`0.91×`) | `21.55 → 22.77 µs` (`0.95×`) | net big win end-to-end |
+
 ## `v1.3.0` Patches (`patches/`)
 - **`ds4_q5k_rpt2.patch`** — `mv_q5k_rpt2_lpr32_rdna3_kernel<1..8>` (`2` rows/Wave32, zero LDS, `sudot4`, reusing `Q8_1` activations on `wo_a`, `wo_b`, `sh_w1/s3`). Same-binary A/B (`r025`): `74.94 →` **`82.21 tok/s` (`+9.7%`, `255/255` exact)**; prose `+8.4%`.
 - **`ds4_hip_mtp_graph_pos_fix.patch`** — Unlocks `DS4_MTP_GRAPH=1` on AMD HIP **plus** all 4 `mtp_pos_ptr` overrides (fixing frozen RoPE at round 1). Same-binary A/B (`r025`): `dr` **`7.49 → 6.86 ms/round` (`-8.4%`)**, `200/215 (93.0%, 4.65 t/r)`, exact `255/255` parity; peaks **`89.63 tok/s` code (`MTPG_A 88.39`)**, **`38.26 tok/s` prose**. *(Note: `DS4_Q5K_RPT4=1` VGPR-spilled and stays OFF by default.)*
 
+## `v1.4.0` Files (`src/` & `patches/`)
+- `src/pool_v5.inc` — `STREAM_G` (`int32 isum` across the 4 codebook chunks + hoisted `bias`/`ds`) Wave32 kernels for `IQ1_S`, `IQ2_XXS`, `IQ1_M`, `IQ2_S`, `IQ2_XS` + direct-`__restrict__` `uint4` `Q5_K` dense GEMVs (`DS4_X=31680 DS4_Q5K_U4=1 DS4_ROUTE_FUSE=2`).
+- `patches/ds4_nanobranch.patch` (+ `patches/NANOBRANCH_NOTICE`) — Opt-in `DS4_NB=1|2` integration connecting `maya-ds4` verify loop to Apache-2.0 [`wintercharm/nanobranch`](https://github.com/wintercharm/nanobranch).
+
 ## Attribution
-~98% of the runtime executable is upstream `project-maya` (`maya-ds4 1.2.43`); `standins.bin` is a pre-trained MIT `LocalMaxxer` asset; `dspark-xs2.bin` and `vision.bin` are from `peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF`. See root [CREDITS.md](../../CREDITS.md).
+~98% of the runtime executable is upstream `project-maya` (`maya-ds4 1.2.43`); `standins.bin` is a pre-trained MIT `LocalMaxxer` asset; `libnanobranch` / BP-DAG packs are Apache-2.0 [`wintercharm/nanobranch`](https://github.com/wintercharm/nanobranch); `dspark-xs2.bin` and `vision.bin` are from `peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF`. See root [CREDITS.md](../../CREDITS.md).

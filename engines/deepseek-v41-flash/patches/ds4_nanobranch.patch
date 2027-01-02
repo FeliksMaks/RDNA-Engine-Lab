@@ -1,0 +1,179 @@
+--- a/src/ds4/ds4_main.cpp
++++ b/src/ds4/ds4_main.cpp
+@@ -40,6 +40,43 @@
+ #include "maya/platform/idle_gate.hpp"
+ #include "maya/spec/draft_policy.hpp"
+ #include "maya/spec/suffix_drafter.hpp"
++#include "nanobranch.h"
++static const nb_bpdag_t* nb_shared_dag() {
++    static const nb_bpdag_t* dag = []() -> const nb_bpdag_t* {
++        const char* p = std::getenv("DS4_NB_DAG");
++        if (!p || !*p) {
++            std::fprintf(stderr, "maya-ds4-nb: DS4_NB_DAG unset (online T0+T1 only)\n");
++            return nullptr;
++        }
++        const nb_bpdag_t* d = nb_bpdag_open_mmap(p);
++        if (d) {
++            int32_t info[6] = {};
++            nb_bpdag_info(d, info);
++            std::fprintf(stderr, "maya-ds4-nb: loaded BP-DAG vocab=%d bits=%d nodes=%d edges=%d pipes=%d\n",
++                         info[0], info[1], info[2], info[3], info[4]);
++        } else {
++            std::fprintf(stderr, "maya-ds4-nb: WARN failed to open %s (online T0+T1 only)\n", p);
++        }
++        return d;
++    }();
++    return dag;
++}
++static int nb_mode() {
++    static const int m = [] { const char* e = std::getenv("DS4_NB"); return e ? std::atoi(e) : 0; }();
++    return m;
++}
++static float nb_conf_min() {
++    static const float c = [] { const char* e = std::getenv("DS4_NB_CONF"); return e ? (float) std::atof(e) : 0.55f; }();
++    return c;
++}
++static int nb_max_draft() {
++    static const int k = [] { const char* e = std::getenv("DS4_NB_MAX"); return e ? std::max(1, std::min(8, std::atoi(e))) : 4; }();
++    return k;
++}
++static long long nb_calls = 0, nb_offered = 0, nb_accepted = 0, nb_tree_hits = 0;
++static void nb_atexit_log() {
++    if (nb_mode() > 0 && std::getenv("DS4_NB_LOG"))
++        std::fprintf(stderr, "maya-ds4-nb: mode=%d calls=%lld offered=%lld accepted=%lld tree_hits=%lld\n",
++                     nb_mode(), nb_calls, nb_offered, nb_accepted, nb_tree_hits);
++}
++
+ 
+ #include <cuda_profiler_api.h>
+ 
+@@ -369,6 +406,17 @@
+     int t_mtp = 1;                                       // this slot's last drafted window's tokens
+     int trust_req = -1;                                  // the request's lookup_trust key (-1: MAYA_DS4_LOOKUP_TRUST)
+     int min_match = 3;
++    nb_ctx_t* nb = nullptr;
++    void nb_ensure(size_t cap) {
++        if (nb_mode() > 0 && !nb) {
++            static bool reg = (std::atexit(nb_atexit_log), true); (void)reg;
++            nb = nb_ctx_create((int32_t) std::min<size_t>(cap > 0 ? cap : 65536, 262144));
++            if (nb) { if (const auto* d = nb_shared_dag()) nb_ctx_set_bpdag(nb, d, -1); }
++        }
++    }
++    ~Lookup() { if (nb) nb_ctx_destroy(nb); }
++    Lookup(const Lookup&) = delete;
++    Lookup& operator=(const Lookup&) = delete;
+     Lookup(int min_match_, int max_t, size_t cap, std::shared_ptr<LookupShared> shared_ = nullptr)
+         : sfx(min_match_, 64, cap),
+           shared(shared_ ? std::move(shared_) : std::make_shared<LookupShared>(max_t)),
+@@ -377,6 +425,11 @@
+     void start(const std::vector<int32_t>& ctx) {   // a request's history: what the state has consumed
+         sfx.reset();
+         sfx.append(ctx.data(), ctx.size());
++        nb_ensure(ctx.size() + 4096);
++        if (nb) {
++            nb_ctx_reset_lane(nb, 1);
++            if (!ctx.empty()) nb_ctx_ingest_prompt(nb, ctx.data(), (int32_t) ctx.size(), 1);
++        }
+         t_mtp = 1;
+     }
+ };
+@@ -607,6 +660,53 @@
+                 sfx_extended = true;
+             }
+         }
++        // NanoBranch (T0a BTB + T0b DeepSeek BP-DAG + T1 TAGE, 0 MiB VRAM, ~0.2 us):
++        //   DS4_NB=1: tree-branch when DSpark disagrees w/ NB (and no suffix match), + fallback when keep==0!
++        //   DS4_NB=2: also extend low-confidence DSpark chain tail with NB predictions.
++        bool nb_used = false;
++        int nb_base_keep = 0;
++        if (nb_mode() > 0 && lk != nullptr && lk->nb != nullptr && !from_lk && !m.drafts_sampled() && room > 1) {
++            const int max_nb = std::min(nb_max_draft(), std::min(room, m.verify_max()) - 1);
++            int32_t nb_toks[8] = {};
++            float nb_confs[8] = {};
++            int32_t nb_tiers[8] = {};
++            const float cmin = nb_conf_min();
++            if (keep == 0 && max_nb > 0) {
++                const int n_nb = nb_ctx_predict(lk->nb, tok, max_nb, nb_toks, nb_confs, nb_tiers);
++                int n_keep = 0;
++                while (n_keep < n_nb && nb_confs[n_keep] >= cmin) ++n_keep;
++                if (n_keep > 0) {
++                    drafts.assign(nb_toks, nb_toks + n_keep);
++                    keep = n_keep;
++                    nb_used = true;
++                    ++nb_calls;
++                    nb_offered += n_keep;
++                }
++            } else if (keep > 0 && k == 0 && !drafts.empty() && temperature <= 0.0f) {
++                const int n_nb = nb_ctx_predict(lk->nb, tok, max_nb, nb_toks, nb_confs, nb_tiers);
++                if (n_nb > 0 && nb_confs[0] >= cmin && nb_toks[0] != drafts[0]) {
++                    m.set_tree_lookup(nb_toks, n_nb, 4);
++                    ++nb_tree_hits;
++                }
++            }
++            if (nb_mode() >= 2 && !nb_used && keep >= 1 && keep < std::min(room, m.verify_max()) - 1) {
++                // Temporarily NOT mutating nb state; skip unless extra_tok==last draft is supported
++                const int ext_lim = std::min(nb_max_draft(), std::min(room, m.verify_max()) - 1 - keep);
++                if (ext_lim > 0) {
++                    const int n_nb = nb_ctx_predict(lk->nb, drafts[(size_t)(keep - 1)], ext_lim, nb_toks, nb_confs, nb_tiers);
++                    int n_ext = 0;
++                    while (n_ext < n_nb && nb_confs[n_ext] >= cmin) ++n_ext;
++                    if (n_ext > 0) {
++                        drafts.resize((size_t) keep);
++                        for (int i = 0; i < n_ext; ++i) drafts.push_back(nb_toks[i]);
++                        keep += n_ext;
++                        nb_base_keep = keep - n_ext;
++                        sfx_extended = true;
++                        nb_used = true;
++                        ++nb_calls;
++                        nb_offered += n_ext;
++                    }
++                }
++            }
++        }
+         // When DS4_TREE_SPEC is active and DraftCost cut keep==0, verify the tree only if room allows a branch.
+         if (keep == 0 && room > 1 && !from_lk && !drafts.empty() && temperature <= 0.0f && m.has_tree_draft()) keep = 1;
+         if (keep > 0) {
+@@ -623,6 +723,7 @@
+                 for (int i = 0; i < acc; ++i) out.push_back(drafts[(size_t) i]);
+             }
+             out.push_back(next);
++            if (nb_used) nb_accepted += std::max(0, acc - nb_base_keep);
+             offered = m.last_verify_was_tree() ? (m.last_verify_T() - 1) : keep;
+             accepted = acc;
+             if (dc != nullptr) {   // (the round's time by its true rows; DSpark's drafts' verdicts when linear)
+@@ -2370,7 +2471,7 @@
+             if (r.logprobs >= 0) lp_out(-1, tok, tok_lp);
+             beat();
+             ++produced;
+-            if (lk) lk->sfx.append(tok);
++            if (lk) { lk->sfx.append(tok); if (lk->nb) { int32_t t_ = tok; nb_ctx_append_tokens(lk->nb, &t_, 1, 1); } }
+             if (in_think && tok == r.think_end) in_think = false;   // (closed: by the model, or by the budget)
+             else if (in_think && r.soft_check(tok, produced)) r.soft_hit = true;   // (#746: closed like the budget)
+             if (produced % 8 == 0) stat_line();
+@@ -2600,7 +2701,7 @@
+                                                  lk->shared);
+             if (slot_lk_owner[(size_t) a.seq] != a.r.rid) {
+                 p->start(m.seq_tokens(a.seq));
+-                p->sfx.append(a.tok);
++                { p->sfx.append(a.tok); if (p->nb) { int32_t t_ = a.tok; nb_ctx_append_tokens(p->nb, &t_, 1, 1); } }
+                 slot_lk_owner[(size_t) a.seq] = a.r.rid;
+             }
+             p->trust_req = a.r.trust;
+@@ -3024,7 +3125,7 @@
+                     ++a.produced;
+                     ++busy_n;
+                     if (lk != nullptr && slot_lks[(size_t) a.seq] && slot_lk_owner[(size_t) a.seq] == a.r.rid)
+-                        slot_lks[(size_t) a.seq]->sfx.append(a.tok);
++                        { slot_lks[(size_t) a.seq]->sfx.append(a.tok); if (slot_lks[(size_t) a.seq]->nb) { int32_t t_ = a.tok; nb_ctx_append_tokens(slot_lks[(size_t) a.seq]->nb, &t_, 1, 1); } }
+                     if (a.in_think && a.tok == a.r.think_end) a.in_think = false;
+                     else if (a.in_think && a.r.soft_check(a.tok, a.produced)) a.r.soft_hit = true;
+                     bool eos_tok = false;
+@@ -5244,7 +5345,7 @@
+             out.push_back(tok);
+             std::printf("%d,", tok);
+             std::fflush(stdout);
+-            if (lk) lk->sfx.append(tok);
++            if (lk) { lk->sfx.append(tok); if (lk->nb) { int32_t t_ = tok; nb_ctx_append_tokens(lk->nb, &t_, 1, 1); } }
+             if (tok == 1 || (int) out.size() >= n) break;
+             if (got.empty()) {
+                 int off = 0, acc = 0;
