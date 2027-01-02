@@ -56,3 +56,26 @@ Three alternating pairs used the same binary and vision settings with thinking o
 | Edit | 314.60 | 366.00 | +16.34% |
 
 Every paired workload mean improved. Responses differed across runs. For the 18 of 21 code pairs with identical text, completion length and stop reason, mean speed rose from 196.00 to 225.28. Only one English pair and one LRU pair matched. Throughput measurements do not establish answer quality. Maximum absolute CPU versus GPU1 difference was 1.66893e-6 over 96 checked batches. Two reversed color fixtures, JPEG text recognition and a follow-up arithmetic request passed on this machine.
+
+## Starting the secondary GPU earlier
+
+Apply [wake.patch](wake.patch) after dual.patch and draft-depth.patch, then rebuild. This optional change is under the same [license](LICENSE). For the tested profile keep the first nine secondary layers, exclusive placement, six CPU workers, 32 swaps, vision and five guesses. Set NC_WAKE=1 in the server environment. Unset it or use 0 to disable the extra launch.
+
+When the primary queues a pass, the secondary service thread starts one up-projection row from its last valid device inputs before waiting for the first route mailbox. This writes scratch only. The real batch replaces the inputs and rewrites its scratch on the same stream before the down projection. No previous answer is consumed. The first pass has no prior inputs and skips the launch. This costs a little extra GPU work. Power and clock transitions were not measured.
+
+The first of nine consecutive secondary layers averaged 552 microseconds of host-observed service versus 161 for the last, with the same average row count. Moving layer 7 to 27 made an isolated batch cost 492 microseconds and lost 2.21% on matching replies in a screen. A 32-row warm-up gave little additional benefit over one row in a single screen.
+
+[Three paired rounds](wake-results.csv) used the same request indices as the draft comparison above. Round A used the new binary with the switch off then on. Rounds B and C used the deployed five-guess binary as control, in reverse then forward order. No compilation ran during these measurements. Median of per-round mean server decode rates, short prompts, thinking off.
+
+| Workload | Control tok/s | One row tok/s | Change | Matching replies |
+|---|---:|---:|---:|---:|
+| All requests | 205.11 | 208.01 | +1.41% | 25/33 |
+| Matching subset | 217.32 | 220.13 | +1.29% | 25/25 |
+| Code | 231.91 | 234.91 | +1.29% | 20/21 |
+| Edit within code | 367.90 | 369.30 | +0.38% | 3/3 |
+| LRU | 199.50 | 203.50 | +2.01% | 3/3 |
+| English | 143.80 | 146.80 | +2.09% | 2/9 |
+
+Matching compares message, completion count and finish reason. The matched subset improved in each round. The two deployed-control rounds alone gained 1.30% on 18 matching replies. English had too few matches to establish an equivalent-output gain. The small test set and changing expert cache limit generalization. Both image color orders, JPEG OCR and post-image arithmetic passed.
+
+Apply [wake-test.patch](wake-test.patch) for the release unit suite. It aligns the synthetic expert buffer for AVX-512, matching the runtime arena. It affects tests only. With the image dependencies on PATH, 218 tests passed and 14 were ignored. The upstream server suite passed 49 checks after both listeners were ready. The same command with a 5,000-token prompt, 150 generated tokens and swaps disabled reproduced all 150 tokens for each temperature (0, 0.7, 1.0) between control and speculative paths within the enabled build.

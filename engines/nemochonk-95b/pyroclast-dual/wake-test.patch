@@ -1,0 +1,16 @@
+--- a/src/nemochonk/iq.rs
++++ b/src/nemochonk/iq.rs
+@@ -379,7 +379,12 @@
+             (IQ1_S, Q2_K), (Q2_K, IQ2_XXS), (Q3_K, Q3_K), (Q3_K, Q4_K), (Q4_K, Q5_K), (Q5_K, Q6_K), (Q6_K, IQ4_XS), (IQ4_XS, Q8_0), (Q8_0, MXFP4), (MXFP4, IQ3_S), (IQ3_XXS, MXFP4), (MXFP4, Q2_K)] {
+             let k = kind([up, down]).unwrap();
+             let (b, [w1, w2]) = made_up_expert(k, &mut next);
+-            let e = b.as_ptr();
++            // Match the aligned expert arena required by the SIMD kernels.
++            let mut arena = vec![0u8; b.len() + 63];
++            let start = arena.as_ptr().align_offset(64);
++            let aligned = &mut arena[start..start + b.len()];
++            aligned.copy_from_slice(&b);
++            let e = aligned.as_ptr();
+             assert!(is(k) && k < 4096);
+             let xs: Vec<Vec<f32>> = (0..9).map(|_| (0..L).map(|_| ((next() % 2001) as f32 / 1000.0 - 1.0) * 20.0).collect()).collect();
+             let from: Vec<_> = xs.iter().map(|x| x.as_ptr()).collect();

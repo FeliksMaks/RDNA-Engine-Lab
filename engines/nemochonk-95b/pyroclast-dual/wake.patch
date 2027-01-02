@@ -1,0 +1,47 @@
+--- a/src/aux.rs
++++ b/src/aux.rs
+@@ -8,7 +8,7 @@
+ struct Args { arena:Ptr,pairs:Ptr,x:Ptr,mid:Ptr,out:Ptr,kind:i32 }
+ pub struct Aux {
+     s:Stream, up:Kernel, down:Kernel, a:Args, host:usize, result:usize,
+-    slots:Vec<u32>, kinds:Vec<i32>, calls:u64, jobs:u64, threshold:usize
++    slots:Vec<u32>, kinds:Vec<i32>, calls:u64, jobs:u64, warm:usize, previous:usize, threshold:usize
+ }
+ impl Aux {
+     pub fn new(model:&dyn std::any::Any)->Result<Option<Self>,String>{
+@@ -54,7 +54,15 @@
+         let a=Args{arena,pairs,x:pairs+(8*MAX) as u64,mid:hip::try_malloc(MAX*I*4)?,out:hip::try_malloc(MAX*L*4)?,kind:0};
+         eprintln!("GPU1 {} expert layers {}..{} ({:.2} GiB) kinds {:?}",g.name,first,first+n,bytes as f64/1073741824.,&kinds[first..first+n]);
+         Ok(Self{s,up:module.get("aux_up"),down:module.get("aux_down"),a,host:host as usize,result:result as usize,slots,kinds,calls:0,jobs:0,
+-           threshold:std::env::var("NC_SECOND_MIN").ok().and_then(|v|v.parse().ok()).unwrap_or(1)})
++           warm:std::env::var("NC_WAKE").ok().and_then(|v|v.parse().ok()).unwrap_or(0),previous:0,threshold:std::env::var("NC_SECOND_MIN").ok().and_then(|v|v.parse().ok()).unwrap_or(1)})
++    }
++    // A pass has been queued on the primary. While it calculates the first
++    // routes, issue a bounded warm-up on the secondary using its last valid
++    // device inputs. Only scratch is written. Same-stream ordering ensures
++    // the real batch replaces the inputs and scratch before aux_down.
++    pub fn wake(&self) {
++        let n=self.warm.min(self.previous);
++        if n>0 {self.s.launch(self.up,(n as u32*16,1),128,&self.a);}
+     }
+     pub fn reserve(&self,prior:&mut [f32]){
+         if std::env::var("NC_SECOND_EXCLUSIVE").as_deref()==Ok("1"){
+@@ -82,7 +90,7 @@
+         self.s.copy_d2h(self.result as *mut u8,a.out,n*L*4);
+         self.s.sync();
+         unsafe{std::ptr::copy_nonoverlapping(self.result as *const f32,out.as_mut_ptr(),n*L);}
+-        self.calls+=1;self.jobs+=n as u64;
++        self.previous=n;self.a.kind=a.kind;self.calls+=1;self.jobs+=n as u64;
+         if self.calls.is_power_of_two(){eprintln!("GPU1 completed {} layer batches / {} expert rows",self.calls,self.jobs);}
+         true
+     }
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -1573,6 +1573,7 @@
+                 let want = step as u32 + 1;
+                 if want == svc.target.load(Acquire) { std::hint::spin_loop(); continue; }
+                 let mi = (want as usize - 1) % MOE;
++                if mi==0 {if let Some(a)=aux.as_ref(){a.wake();}}
+                 let mail = |t: usize| unsafe { &*((mails + (mi * VT + t) * MAIL) as *const Mail) };
+                 let wait = |t: usize| { let mut n = 0u32; while (mail(t).seq.load(Acquire).wrapping_sub(want) as i32) < 0 { n += 1; if n > 4_000_000 { std::thread::yield_now(); } else { std::hint::spin_loop(); } } };
+                 wait(0);
