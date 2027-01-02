@@ -1,0 +1,44 @@
+--- a/src/engine.rs
++++ b/src/engine.rs
+@@ -1166,6 +1166,14 @@
+     // ------------------------------------------------------------ decode
+     /// Most tokens in one pass: one state is the one before it.
+     fn widest(&self) -> usize { self.states - 1 }
++    // NemoChonk's draft head emits one token per invocation. Use the existing
++    // verification ring, reserving one input row and respecting --guess.
++    // Leave the text lookup predictor and the other model families unchanged.
++    fn draft_limit(&self) -> usize {
++        let nc = std::any::TypeId::of::<Model>() == std::any::TypeId::of::<crate::nemochonk::model::Model>();
++        let cap = if nc { (VT - 1).min(6).min(self.widest() - 1) } else { DRAFTS };
++        self.opt.guess.min(cap)
++    }
+     /// Queues one pass over `n` consecutive tokens (1 to `widest`), whose ids are at `ids` (GPU or page-locked memory), from
+     /// position `pos` on. The weights are read once for all of them. With `sample`, draws the successor of every token.
+     fn pass(&mut self, ids: Ptr, pos: usize, n: usize, sample: Option<(&Sampling, &[f32])>, want_logits: bool) {
+@@ -1278,7 +1286,7 @@
+         self.adjust = [0; VT];
+         let mut repeats = if w.begun { w.repeats.take() } else { Repeats::new(sp.penalty, self.usual.clone(), self.tokens.iter().copied().chain(lead).chain([first]).collect()) };
+         if repeats.is_some() && self.h_adjust.is_null() { self.h_adjust = hip::host_alloc(VT * PENALIZED * 8, true) as _; }
+-        let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.clamp(self.opt.guess.min(DRAFTS), self.widest() - 1) };
++        let most = if self.opt.guess == 0 { 0 } else { self.opt.copy.clamp(self.draft_limit(), self.widest() - 1) };
+         if most > 0 && !w.begun { self.look.start(&self.tokens, lead.unwrap_or(first)); if lead.is_some() { self.look.push(first); } }
+         self.service(true);
+         let m_draft = self.m.draft.is_some() && most > 0;
+@@ -1336,7 +1344,7 @@
+                         // the guesser may use the random numbers of the model's own draw, where that simply adds one to every score
+                 let luck = if draw_mode(sp) == 2 { 1.0 / sp.temp } else { 0.0 };
+                 let at = self.tokens.len();
+-                let (ids, g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (luck, std::array::from_fn(|i| uniform(at + i))));
++                let (ids, g) = self.draft(input, room.min(self.draft_limit()), (luck, std::array::from_fn(|i| uniform(at + i))));
+                         (ids, g.iter().map(|x| x.0).collect(), g.iter().map(|x| x.1).collect::<Vec<f32>>())
+                     };
+                     let drafted = sure.len();
+@@ -1904,7 +1912,7 @@
+         }
+         if !m_draft || self.last_n == 0 || room == 0 || way == 0 { return (vec![], vec![], text); }
+         let (luck, at) = (if draw_mode(sp) == 2 { 1.0 / sp.temp } else { 0.0 }, self.tokens.len());
+-        let (_, mut g) = self.draft(input, room.min(self.opt.guess).min(DRAFTS), (luck, std::array::from_fn(|i| uniform(sp.seed, at + i))));
++        let (_, mut g) = self.draft(input, room.min(self.draft_limit()), (luck, std::array::from_fn(|i| uniform(sp.seed, at + i))));
+         if way == 1 { let sure = (0..g.len()).take_while(|&i| self.trust[i][bin(g[i].1)] >= SURE).count(); g.truncate(sure); }
+         if self.m.all() > MOE * EXPERTS {
+             let mut c = self.svc.cache.lock().unwrap();
