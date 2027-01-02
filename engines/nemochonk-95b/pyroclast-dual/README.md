@@ -79,3 +79,21 @@ The first of nine consecutive secondary layers averaged 552 microseconds of host
 Matching compares message, completion count and finish reason. The matched subset improved in each round. The two deployed-control rounds alone gained 1.30% on 18 matching replies. English had too few matches to establish an equivalent-output gain. The small test set and changing expert cache limit generalization. Both image color orders, JPEG OCR and post-image arithmetic passed.
 
 Apply [wake-test.patch](wake-test.patch) for the release unit suite. It aligns the synthetic expert buffer for AVX-512, matching the runtime arena. It affects tests only. With the image dependencies on PATH, 218 tests passed and 14 were ignored. The upstream server suite passed 49 checks after both listeners were ready. The same command with a 5,000-token prompt, 150 generated tokens and swaps disabled reproduced all 150 tokens for each temperature (0, 0.7, 1.0) between control and speculative paths within the enabled build.
+
+## Single versus dual by drafting mode
+
+[Per-request timings](mtp-matrix.csv) from the wake build with the same Q4 XL weights, vision enabled, 500K cap, six physical cores, 32 swaps, 0.35 confidence threshold and 160 history. A fresh process served two warmups followed by Python, Rust, editing, two prose prompts, LRU and a high-reasoning database request. Each timed set generated 2,351 tokens. The six other prompts had reasoning disabled. Time excludes model loading and includes prefill. The speed column divides total generated tokens after each first token by total decode time. This seven-request test uses different lengths and tasks from the code table above.
+
+| Placement | Draft mode | Decode tok/s | Seven requests (s) |
+|---|---|---:|---:|
+| RX 7900 XT | Off | 98.8 | 24.80 |
+| Both | Off | 101.1 | 24.43 |
+| Both | Lookup only | 121.2 | 20.59 |
+| Both | Q8 MTP depth 3 plus lookup | 193.1 | 13.40 |
+| RX 7900 XT | Q8 MTP depth 5 plus lookup | 161.0 | 15.66 |
+| Both | Q8 MTP depth 5 plus lookup | 192.2 | 13.44 |
+
+The depth-five rows combine two runs in opposite order. Dual decode won 14/14 requests, with matching messages, token counts and finish reasons in 5/14. Other rows are single screens. The 0.05 s difference between depths three and five is inconclusive. The high-reasoning item hit its output limit. These runs measure throughput, not answer quality.
+
+For run labels mxA and mxB, the first digit after the letter indicates secondary layer count, the next is --guess. The copy suffix means --draft off with positive --guess. That freed primary space for 4,641 expert slots versus 4,023 with the head loaded. Depth zero kept the head loaded and proposed zero tokens. The lookup-only run accepted 455 of 480 proposals yet only the edit exceeded 105 tok/s. With depth five, both cards together accepted 2,886 of 4,036 proposals across the two runs, combining lookup and MTP. Acceptance percentage alone is insufficient to predict speed.
+A separate single screen produced identical 203-token answers on 38, 522 and 4,108 input tokens. Single-card prompt times were 127.8, 293.5 and 988.9 ms versus dual 136.5, 307.8 and 1004.4 ms. Combined prompt and decode time at 4,108 was 1839.9 ms single versus 1742.1 ms dual. Single-card startup also took about a second less. Next measure short answers at 4K and 32K with representative documents and cache misses before changing placement. Profile prefill separately from generation.
